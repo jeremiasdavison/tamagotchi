@@ -1,0 +1,40 @@
+# ✦ Deskpet
+
+Asistente de productividad de escritorio en una Waveshare ESP32-S3-Touch-LCD-1.54: cara wireframe, voz y cerebro (OpenAI), con acceso a tu vault, a tus apps de Composio y control total de la placa.
+
+## Puesta en marcha
+
+1. Redes WiFi (lee las claves del Llavero, aprobás cada una en macOS):
+   `python3 tools/cargar_wifi.py`
+2. Claude: `ant auth login`
+3. Voz: creá una clave en console.x.ai y guardala en `bridge/data/secrets.env` como `XAI_API_KEY=...`
+4. Bridge: `bridge/.venv/bin/python bridge/bridge.py`
+
+## Uso
+
+| Gesto / botón | Qué hace |
+|---|---|
+| BOOT (botón del micrófono) | Cada toque apaga o prende el micrófono |
+| Botón PLUS (GPIO 5) | Tocar sube el volumen, mantener lo baja |
+| Botón del medio (GPIO 4) | Suspender (sueño profundo) / reactivar |
+| Mantener apretada la pantalla | Hablarle, solo si el micrófono está prendido (soltar = envía) |
+| Deslizar hacia abajo desde arriba | Panel: hora, WiFi, cerebro IA, batería, Bluetooth, modelo de IA, volumen, brillo y Suspender |
+| Deslizar hacia arriba (desde abajo) en el panel | Cerrar el panel |
+| Sacudir | Se marea |
+
+La silueta brilla en blanco en reposo, amarillo cuando escucha o habla, y un destello la recorre cuando piensa.
+
+## Composio
+
+En `bridge/data/secrets.env` completá `COMPOSIO_MCP_URL` (la URL del servidor MCP que armaste en Composio) y `COMPOSIO_API_KEY`, y reiniciá el bridge. Grok va a poder usar todas esas apps.
+
+Desde la Mac: `curl -XPOST localhost:8788/say -d '{"text":"hola"}'`
+
+## Firmware
+
+`cd firmware && pio run -t upload`. Consola serie: `status`, `scan`, `wifilist`, `vol 0-100`, `mode human|eyes`, `expr <nombre>`, `ask <texto>`.
+El firmware original quedó en `../backup_firmware/`.
+
+## Control de la placa por el agente
+
+El agente usa la herramienta `placa` (API `POST http://<ip-placa>/cmd` con el token) para: escanear WiFi, activar Bluetooth y escanear dispositivos, leer sensores, batería y temperatura, cambiar volumen, brillo, micrófono, modelo, expresión, abrir el panel, suspender o reiniciar. Por seguridad no puede tocar redes guardadas, el token ni la dirección del bridge (eso solo por USB).
