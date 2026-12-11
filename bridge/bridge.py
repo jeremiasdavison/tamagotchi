@@ -16,7 +16,7 @@ Uso:
   .venv/bin/python bridge.py --vincular   # le pasa el token a la placa por USB (una vez)
 Credenciales: Claude con `ant auth login`; voz con XAI_API_KEY (variable o línea en data/secrets.env).
 """
-import array, glob, io, urllib.error, json, os, re, secrets, subprocess, sys, threading, time, unicodedata, urllib.parse, urllib.request, uuid, wave
+import array, glob, io, shlex, shutil, urllib.error, json, os, re, secrets, subprocess, sys, threading, time, unicodedata, urllib.parse, urllib.request, uuid, wave
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -202,6 +202,118 @@ def listar_vault(carpeta: str = "") -> str:
     return "\n".join(items[:80])
 
 
+# ------------------------------------------------------------------ uso de IA (Claude Code local + API del cerebro)
+_cc_cache = {"t": 0, "data": None}
+
+
+def claude_code_usage() -> dict:
+    if time.time() - _cc_cache["t"] < 60 and _cc_cache["data"]:
+        return _cc_cache["data"]
+    now = datetime.now().astimezone()
+    week_ago, seen, msgs = now - timedelta(days=7), set(), []
+    for f in (Path.home() / ".claude" / "projects").rglob("*.jsonl"):
+        try:
+            if datetime.fromtimestamp(f.stat().st_mtime).astimezone() < week_ago:
+                continue
+            for line in f.open(errors="ignore"):
+                if '"usage"' not in line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                m = d.get("message") or {}
+                u, key = m.get("usage"), m.get("id") or d.get("requestId")
+                if not u or not d.get("timestamp") or key in seen:
+                    continue
+                seen.add(key)
+                ts = datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00")).astimezone()
+                if ts < week_ago:
+                    continue
+                tok = u.get("input_tokens", 0) + u.get("output_tokens", 0) + u.get("cache_creation_input_tokens", 0)
+                msgs.append((ts, tok, u.get("cache_read_input_tokens", 0)))
+        except OSError:
+            continue
+    msgs.sort()
+    # bloque de 5 h como lo cuenta Claude: empieza en la hora redonda del primer mensaje
+    block_start = None
+    for ts, _, _ in msgs:
+        if block_start is None or ts >= block_start + timedelta(hours=5):
+            block_start = ts.replace(minute=0, second=0, microsecond=0)
+    active = block_start and now < block_start + timedelta(hours=5)
+    blk = [m for m in msgs if active and m[0] >= block_start]
+    today = [m for m in msgs if m[0].date() == now.date()]
+    data = {
+        "bloque_tokens": sum(m[1] for m in blk), "bloque_mensajes": len(blk),
+        "bloque_reinicia": (block_start + timedelta(hours=5)).strftime("%H:%M") if active else None,
+        "hoy_tokens": sum(m[1] for m in today), "hoy_mensajes": len(today),
+        "semana_tokens": sum(m[1] for m in msgs), "semana_mensajes": len(msgs),
+        "semana_cache_leido": sum(m[2] for m in msgs),
+    }
+    _cc_cache.update(t=time.time(), data=data)
+    return data
+
+
+def usage_summary() -> dict:
+    out = {"claude_code": claude_code_usage(), "cerebro": {"proveedor": PROVIDER, "modelo": LLM_MODEL, **LIMITS}}
+    if XAI_KEY:
+        try:
+            req = urllib.request.Request("https://api.x.ai/v1/api-key", headers={"Authorization": f"Bearer {XAI_KEY}"})
+            k = json.load(urllib.request.urlopen(req, timeout=8))
+            out["grok"] = {"estado": "bloqueada" if k.get("api_key_blocked") or k.get("team_blocked") else "activa", "nombre": k.get("name", "")}
+        except Exception as e:
+            out["grok"] = {"estado": f"error: {e}"}
+    else:
+        out["grok"] = {"estado": "sin clave de xAI cargada"}
+    return out
+
+
+@beta_tool
+def uso_ia() -> str:
+    """Uso y límites de IA de Jeremías: Claude Code en esta Mac (bloque de 5 h, hoy, semana) y la API que usa Deskpet (límites restantes por minuto, tokens de hoy)."""
+    return json.dumps(usage_summary(), ensure_ascii=False)
+
+
+# ------------------------------------------------------------------ agentes de código en una terminal nueva
+PROJECTS = Path.home() / "Projects"
+
+
+@beta_tool
+def listar_proyectos() -> str:
+    """Lista las carpetas de proyectos de Jeremías (en ~/Projects)."""
+    if not PROJECTS.is_dir():
+        return "No existe ~/Projects."
+    return "\n".join(sorted(p.name for p in PROJECTS.iterdir() if p.is_dir() and not p.name.startswith(".")))
+
+
+@beta_tool
+def lanzar_agente_codigo(agente: str, tarea: str, carpeta: str = "") -> str:
+    """Abre una terminal nueva en la Mac y lanza un agente de código con una tarea: Claude Code ("claude") o Grok Build ("grok").
+    El agente queda corriendo a la vista de Jeremías, que lo puede seguir y aprobar desde la terminal.
+
+    Args:
+        agente: "claude" o "grok".
+        tarea: Lo que el agente tiene que hacer, en lenguaje natural.
+        carpeta: Nombre de la carpeta dentro de ~/Projects (o ruta absoluta). Vacío = ~/Projects.
+    """
+    cli = {"claude": "claude", "grok": "grok"}.get(agente.lower().strip())
+    if not cli:
+        return "Agente desconocido: usá claude o grok."
+    exe = shutil.which(cli) or (str(Path.home() / ".local/bin" / cli) if (Path.home() / ".local/bin" / cli).exists() else None)
+    if not exe:
+        return f"{agente} no está instalado en la Mac." + (" Instalá la CLI de Grok Build para usarlo." if cli == "grok" else "")
+    d = Path(carpeta).expanduser() if carpeta.startswith(("/", "~")) else PROJECTS / carpeta
+    if not d.is_dir():
+        return f"No existe la carpeta {d}."
+    cmd = f"cd {shlex.quote(str(d))} && {shlex.quote(exe)} {shlex.quote(tarea)}"
+    script = 'tell application "Terminal"\nactivate\ndo script ' + json.dumps(cmd, ensure_ascii=False) + "\nend tell"
+    r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=15)
+    if r.returncode != 0:
+        return f"No pude abrir la terminal: {r.stderr.strip()}"
+    print(f"[agente] {agente} en {d}: {tarea}")
+    return f"Abrí una terminal en {d.name} con {agente} trabajando en la tarea."
+
+
 # ------------------------------------------------------------------ herramientas de la Mac
 @beta_tool
 def hora_y_fecha() -> str:
@@ -357,7 +469,7 @@ def cara(expresion: str) -> str:
     return "ok"
 
 
-TOOLS = [placa, buscar_en_vault, leer_nota, listar_vault, hora_y_fecha, clima, recordatorio, ver_recordatorios, anotar,
+TOOLS = [placa, uso_ia, listar_proyectos, lanzar_agente_codigo, buscar_en_vault, leer_nota, listar_vault, hora_y_fecha, clima, recordatorio, ver_recordatorios, anotar,
          notificacion_mac, abrir, musica, volumen, estado_mac, cara,
          {"type": "web_search_20260318", "name": "web_search", "max_uses": 2}]
 
@@ -368,6 +480,8 @@ Tu respuesta se dice EN VOZ ALTA. {cfg["tono"]} Máximo 2 oraciones cortas (meno
 Antes de responder llamá a `cara` con la expresión que acompaña lo que decís.
 Tenés acceso a la base de conocimiento personal de Jeremías (su vault de Obsidian en GitHub). Cuando pregunte por sus proyectos, clientes, reuniones, decisiones, metas, aprendizajes o cualquier cosa suya, primero usá `buscar_en_vault`, después `leer_nota` con la nota más relevante (siempre leela, no respondas solo con el nombre de la nota), y respondé con el dato concreto que encontraste (resumido para decir en voz alta).
 Tenés control total de tu propio cuerpo, la placa ESP32-S3, con la herramienta `placa` (WiFi, Bluetooth, sensores, batería, brillo, volumen, micrófono, panel, sonidos, reinicio). Usala cuando te pidan algo de la placa o necesites datos de ella.
+Podés lanzar agentes de código (Claude Code o Grok Build) en una terminal nueva de la Mac con `lanzar_agente_codigo`; usá `listar_proyectos` para elegir la carpeta. Antes de lanzarlo, decile en voz alta qué agente, en qué carpeta y con qué tarea, y esperá su confirmación en el próximo mensaje.
+Si pregunta por su uso o límites de IA, usá `uso_ia`.
 Para hora, clima, recordatorios, música, volumen, abrir apps, avisos en la Mac o info de internet, usá la herramienta que corresponda.
 Si tenés herramientas `composio__...`, son las apps de Jeremías conectadas por Composio (mail, calendario, Notion, GitHub, Slack, etc.): usalas cuando te pida algo de esas apps. Primero `composio__COMPOSIO_SEARCH_TOOLS` con la tarea en palabras simples, después `composio__COMPOSIO_MULTI_EXECUTE_TOOL` con la herramienta que encontraste. Antes de mandar, publicar, borrar o pagar algo, confirmá con él en voz alta qué vas a hacer y esperá su sí en el próximo mensaje.
 
@@ -476,10 +590,28 @@ def think(event: dict) -> dict:
 
 
 # ------------------------------------------------------------------ voz (OpenAI o xAI)
+LIMITS = {"tokens_hoy": 0, "pedidos_hoy": 0, "dia": datetime.now().date().isoformat()}
+
+
 def api_post(path: str, data: bytes, ctype: str, timeout=60) -> bytes:
     req = urllib.request.Request(f"{API_BASE}{path}", data=data, method="POST",
                                  headers={"Authorization": f"Bearer {API_KEY}", "Content-Type": ctype})
-    return urllib.request.urlopen(req, timeout=timeout).read()
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        body = r.read()
+        if path.endswith("/chat/completions"):
+            h = r.headers
+            for k in ("limit-requests", "remaining-requests", "limit-tokens", "remaining-tokens", "reset-requests", "reset-tokens"):
+                if h.get(f"x-ratelimit-{k}"):
+                    LIMITS[k] = h.get(f"x-ratelimit-{k}")
+            today = datetime.now().date().isoformat()
+            if LIMITS["dia"] != today:
+                LIMITS.update(tokens_hoy=0, pedidos_hoy=0, dia=today)
+            try:
+                LIMITS["tokens_hoy"] += json.loads(body).get("usage", {}).get("total_tokens", 0)
+            except Exception:
+                pass
+            LIMITS["pedidos_hoy"] += 1
+        return body
 
 
 def multipart(fields: list, wav: bytes) -> tuple[bytes, str]:
@@ -613,6 +745,8 @@ class H(BaseHTTPRequestHandler):
                         outbox.append({"say": clean("Le recuerdo: " + d["texto"]), "expression": "surprised", "wake": True})
                 msg = outbox.pop(0) if outbox else {}
             return self._json(200, with_voice(msg, "say") if msg else {})
+        if self.path == "/usage":
+            return self._json(200, usage_summary())
         if self.path == "/":
             return self._json(200, {"ok": True, "modelo": LLM_MODEL if USE_GROK else MODEL, "modelos": MODELS, "voz": VOICE, "vault": (VAULT / ".git").exists(),
                                     "composio": bool(composio and composio.session), "herramientas_composio": len(composio.tools) if composio else 0})

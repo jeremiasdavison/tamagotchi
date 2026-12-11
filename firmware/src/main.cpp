@@ -40,7 +40,7 @@
 #define QMI_ADDR 0x6B
 #define SW 240
 #define SH 240
-#define FW_VERSION "5.1"
+#define FW_VERSION "5.3"
 
 Arduino_DataBus *bus = new Arduino_ESP32SPI(LCD_DC, LCD_CS, LCD_SCK, LCD_MOSI, GFX_NOT_DEFINED);
 Arduino_GFX *panel = new Arduino_ST7789(bus, LCD_RST, 0, true, SW, SH);
@@ -93,6 +93,8 @@ void react(Expr e, uint32_t ms) { tempExpr = e; tempUntil = millis() + ms; }
 // ---------------------------------------------------------------- estado
 struct Pet { bool asleep = false; } pet;  // "asleep" = pantalla en reposo por inactividad
 uint32_t lastInteraction = 0, wakeUntil = 0;
+// cabeza con inercia: el giroscopio le da impulso y un resorte la devuelve a su lugar
+float jYaw = 0, jPitch = 0, jRoll = 0, vYaw = 0, vPitch = 0, vRoll = 0, jX = 0, jY = 0, vX = 0, vY = 0;
 float lookX = 0, lookY = 0, lookTX = 0, lookTY = 0, bounce = 0, bounceV = 0, tiltX = 0, tiltY = 0;
 uint32_t nextSaccade = 0;
 bool touchLooking = false; float touchLX = 0, touchLY = 0;
@@ -101,7 +103,8 @@ bool micEnabled = true, bleOn = false;
 uint32_t tRender = 0, tLvgl = 0, frames = 0, fpsShown = 0;
 uint32_t volShownUntil = 0;
 String subText; uint32_t subUntil = 0;
-bool panelOpen = false;
+bool panelOpen = false, usageOpen = false;
+volatile bool usageWanted = false, usageNew = false; String usageJson;
 
 // ---------------------------------------------------------------- red / cerebro / voz
 WiFiMulti wifiMulti;
@@ -245,11 +248,11 @@ void drawSilhouette(Expr e, uint32_t now) {
   float t = now / 1000.0f;
   bool think = thinkingNow && !speakingNow;
   float R = 100;
-  float hx = 120 + (e == E_DIZZY ? sinf(t * 6) * 8 : 0);
-  float hy = 112 + pose.nod * 0.8f + bounce + sinf(t * 1.6f) * 1.2f * pose.breath;
+  float hx = 120 + jX + (e == E_DIZZY ? sinf(t * 6) * 8 : 0);
+  float hy = 112 + jY + pose.nod * 0.8f + bounce + sinf(t * 1.6f) * 1.2f * pose.breath;
   float mouth = speakingNow ? min(1.0f, spkLevel * 1.4f) : 0;
   float bright = constrain(pose.glow, 0.4f, 1.4f);
-  float yaw = lookX * 0.45f + sinf(t * 0.35f) * 0.06f, pitch = -lookY * 0.25f - pose.nod * 0.012f, roll = pose.tilt;
+  float yaw = constrain(lookX * 0.4f + jYaw, -0.6f, 0.6f) + sinf(t * 0.35f) * 0.06f, pitch = constrain(-lookY * 0.22f + jPitch - pose.nod * 0.012f, -0.4f, 0.4f), roll = pose.tilt + jRoll;
   float cyw = cosf(yaw), syw = sinf(yaw), cp = cosf(pitch), sp = sinf(pitch), crl = cosf(roll), srl = sinf(roll);
   float lx = -0.25f, ly = -0.45f, lz = 0.86f;
   RGB line = W_LINE;
@@ -356,7 +359,7 @@ static lv_disp_draw_buf_t drawBuf;
 static lv_disp_drv_t dispDrv;
 static lv_indev_drv_t indevDrv;
 lv_obj_t *faceCanvas, *lblTime, *lblBatt, *lblSub, *volBox, *volBar, *volLbl;
-lv_obj_t *pBtSub, *ddModel, *pnl, *pTime, *pDate, *pWifi, *pWifiSub, *pBrain, *pBrainSub, *pBatt, *pBattSub, *pBattBar, *pBt, *pBars[3], *pFoot, *sVol = nullptr, *sBri;
+lv_obj_t *uPnl, *uBlock, *uBlockSub, *uHoy, *uSem, *uApiTitle, *uReq, *uReqBar, *uTok, *uTokBar, *uApiHoy, *uGrok, *pBtSub, *ddModel, *pnl, *pTime, *pDate, *pWifi, *pWifiSub, *pBrain, *pBrainSub, *pBatt, *pBattSub, *pBattBar, *pBt, *pBars[3], *pFoot, *sVol = nullptr, *sBri;
 volatile bool tpDown = false; volatile int tpX = 0, tpY = 0;
 
 void flushCb(lv_disp_drv_t *d, const lv_area_t *a, lv_color_t *c) {
@@ -364,7 +367,7 @@ void flushCb(lv_disp_drv_t *d, const lv_area_t *a, lv_color_t *c) {
   lv_disp_flush_ready(d);
 }
 void touchCb(lv_indev_drv_t *, lv_indev_data_t *data) {
-  data->state = (tpDown && panelOpen) ? LV_INDEV_STATE_PR : LV_INDEV_STATE_REL;
+  data->state = (tpDown && (panelOpen || usageOpen)) ? LV_INDEV_STATE_PR : LV_INDEV_STATE_REL;
   data->point.x = tpX; data->point.y = tpY;
 }
 
@@ -493,6 +496,86 @@ void buildUI() {
   pFoot = label(pnl, &lv_font_montserrat_12, 0x444444, ""); lv_obj_set_width(pFoot, 220);
   lv_obj_set_style_text_align(pFoot, LV_TEXT_ALIGN_CENTER, 0);
   lv_obj_add_flag(pnl, LV_OBJ_FLAG_HIDDEN);
+
+  // ---------- hoja de uso de IA (se abre deslizando de abajo hacia arriba)
+  uPnl = lv_obj_create(scr);
+  lv_obj_set_size(uPnl, SW, SH); lv_obj_set_pos(uPnl, 0, SH);
+  lv_obj_set_style_bg_color(uPnl, LVC(0x080808), 0); lv_obj_set_style_bg_opa(uPnl, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_width(uPnl, 0, 0); lv_obj_set_style_radius(uPnl, 0, 0);
+  lv_obj_set_style_pad_all(uPnl, 10, 0); lv_obj_set_style_pad_row(uPnl, 8, 0);
+  lv_obj_set_flex_flow(uPnl, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_scroll_dir(uPnl, LV_DIR_VER); lv_obj_set_scrollbar_mode(uPnl, LV_SCROLLBAR_MODE_OFF);
+  lv_obj_t *hd = lv_obj_create(uPnl);
+  lv_obj_set_size(hd, 220, 30); lv_obj_set_style_bg_opa(hd, LV_OPA_TRANSP, 0); lv_obj_set_style_border_width(hd, 0, 0);
+  lv_obj_set_style_pad_all(hd, 0, 0); lv_obj_clear_flag(hd, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_t *ht = label(hd, &lv_font_montserrat_20, 0xe6e6e6, "Uso de IA"); lv_obj_align(ht, LV_ALIGN_LEFT_MID, 0, 0);
+  lv_obj_t *hdot = lv_obj_create(hd); lv_obj_set_size(hdot, 8, 8); lv_obj_set_style_radius(hdot, 4, 0);
+  lv_obj_set_style_bg_color(hdot, LVC(0xF5C418), 0); lv_obj_set_style_border_width(hdot, 0, 0); lv_obj_align(hdot, LV_ALIGN_RIGHT_MID, -2, 0);
+
+  lv_obj_t *c1 = card(uPnl, 220);
+  label(c1, &lv_font_montserrat_12, 0x555555, "Claude Code - esta Mac");
+  uBlock = label(c1, &lv_font_montserrat_32, 0xF5C418, "-");
+  uBlockSub = label(c1, &lv_font_montserrat_12, 0x888888, "tokens en el bloque de 5 h");
+  uHoy = label(c1, &lv_font_montserrat_12, 0xdddddd, "");
+  uSem = label(c1, &lv_font_montserrat_12, 0xdddddd, "");
+
+  lv_obj_t *c2 = card(uPnl, 220);
+  uApiTitle = label(c2, &lv_font_montserrat_12, 0x555555, "Cerebro Deskpet");
+  uReq = label(c2, &lv_font_montserrat_12, 0x888888, "Pedidos por minuto"); uReqBar = thinBar(c2, 198, 0xF5C418);
+  uTok = label(c2, &lv_font_montserrat_12, 0x888888, "Tokens por minuto"); uTokBar = thinBar(c2, 198, 0xdddddd);
+  uApiHoy = label(c2, &lv_font_montserrat_12, 0xdddddd, "");
+
+  lv_obj_t *c3 = card(uPnl, 220);
+  label(c3, &lv_font_montserrat_12, 0x555555, "Grok");
+  uGrok = label(c3, &lv_font_montserrat_14, 0xdddddd, "-"); lv_label_set_long_mode(uGrok, LV_LABEL_LONG_WRAP); lv_obj_set_width(uGrok, 200);
+
+  lv_obj_t *nt = label(uPnl, &lv_font_montserrat_12, 0x444444, "Los limites de los planes claude.ai y SuperGrok no se publican por API.");
+  lv_obj_set_width(nt, 220); lv_label_set_long_mode(nt, LV_LABEL_LONG_WRAP);
+  lv_obj_add_flag(uPnl, LV_OBJ_FLAG_HIDDEN);
+}
+
+String human(long n) {
+  if (n >= 1000000) return String(n / 1e6, 2) + "M";
+  if (n >= 1000) return String(n / 1e3, 1) + "k";
+  return String(n);
+}
+static void animUY(void *obj, int32_t v) { lv_obj_set_y((lv_obj_t *)obj, v); }
+static void animUDone(lv_anim_t *a) { if (!usageOpen) lv_obj_add_flag(uPnl, LV_OBJ_FLAG_HIDDEN); }
+void setUsage(bool open) {
+  if (open == usageOpen) return;
+  usageOpen = open;
+  if (open) { usageWanted = true; lv_obj_clear_flag(uPnl, LV_OBJ_FLAG_HIDDEN); lv_obj_scroll_to_y(uPnl, 0, LV_ANIM_OFF); }
+  lv_anim_t a; lv_anim_init(&a);
+  lv_anim_set_var(&a, uPnl); lv_anim_set_exec_cb(&a, animUY);
+  lv_anim_set_values(&a, lv_obj_get_y(uPnl), open ? 0 : SH);
+  lv_anim_set_time(&a, 280); lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+  lv_anim_set_ready_cb(&a, animUDone);
+  lv_anim_start(&a);
+  lastInteraction = millis();
+}
+void updateUsage() {
+  if (!usageNew) return;
+  usageNew = false;
+  JsonDocument d;
+  if (deserializeJson(d, usageJson)) return;
+  JsonObject cc = d["claude_code"];
+  lv_label_set_text(uBlock, human(cc["bloque_tokens"] | 0L).c_str());
+  String sub = String("tokens en el bloque de 5 h");
+  if (!cc["bloque_reinicia"].isNull()) sub += String(" - reinicia ") + (const char *)cc["bloque_reinicia"];
+  else sub = "sin bloque activo de 5 h";
+  lv_label_set_text(uBlockSub, sub.c_str());
+  lv_label_set_text(uHoy, (String("Hoy  ") + human(cc["hoy_tokens"] | 0L) + "  -  " + String((int)(cc["hoy_mensajes"] | 0)) + " msj").c_str());
+  lv_label_set_text(uSem, (String("7 dias  ") + human(cc["semana_tokens"] | 0L) + "  -  " + String((int)(cc["semana_mensajes"] | 0)) + " msj").c_str());
+  JsonObject br = d["cerebro"];
+  lv_label_set_text(uApiTitle, (String("Cerebro Deskpet - ") + (const char *)(br["modelo"] | "-")).c_str());
+  long lr = String((const char *)(br["limit-requests"] | "0")).toInt(), rr = String((const char *)(br["remaining-requests"] | "0")).toInt();
+  long lt = String((const char *)(br["limit-tokens"] | "0")).toInt(), rt = String((const char *)(br["remaining-tokens"] | "0")).toInt();
+  if (lr > 0) { lv_label_set_text(uReq, (String("Pedidos/min  ") + human(rr) + " / " + human(lr)).c_str()); lv_bar_set_value(uReqBar, (int)(100 * rr / lr), LV_ANIM_ON); }
+  else lv_label_set_text(uReq, "Pedidos/min  (se ve tras la primera consulta)");
+  if (lt > 0) { lv_label_set_text(uTok, (String("Tokens/min  ") + human(rt) + " / " + human(lt)).c_str()); lv_bar_set_value(uTokBar, (int)(100 * rt / lt), LV_ANIM_ON); }
+  else lv_label_set_text(uTok, "Tokens/min  -");
+  lv_label_set_text(uApiHoy, (String("Hoy  ") + human(br["tokens_hoy"] | 0L) + " tok  -  " + String((int)(br["pedidos_hoy"] | 0)) + " pedidos").c_str());
+  lv_label_set_text(uGrok, fold(String((const char *)(d["grok"]["estado"] | "-"))).c_str());
 }
 
 static void animY(void *obj, int32_t v) { lv_obj_set_y((lv_obj_t *)obj, v); }
@@ -574,20 +657,21 @@ void tpInit() {
 }
 
 // ---------------------------------------------------------------- IMU
-bool imuOk = false; float ax = 0, ay = 0, az = 1;
+bool imuOk = false; float ax = 0, ay = 0, az = 1, gx = 0, gy = 0, gz = 0;
 void qmiW(uint8_t r, uint8_t v) { Wire.beginTransmission(QMI_ADDR); Wire.write(r); Wire.write(v); Wire.endTransmission(); }
 void imuInit() {
   Wire.beginTransmission(QMI_ADDR); Wire.write(0x00); Wire.endTransmission(false);
   if (Wire.requestFrom(QMI_ADDR, 1) != 1 || Wire.read() != 0x05) return;
-  qmiW(0x02, 0x40); qmiW(0x03, 0x16); qmiW(0x08, 0x01);
+  qmiW(0x02, 0x40); qmiW(0x03, 0x16); qmiW(0x04, 0x55); qmiW(0x08, 0x03);  // acelerómetro ±4g + giroscopio ±512 dps
   imuOk = true;
 }
 void imuRead() {
   if (!imuOk) return;
   Wire.beginTransmission(QMI_ADDR); Wire.write(0x35); if (Wire.endTransmission(false)) return;
-  if (Wire.requestFrom(QMI_ADDR, 6) != 6) return;
-  int16_t v[3]; for (int i = 0; i < 3; i++) { uint8_t l = Wire.read(), h = Wire.read(); v[i] = (int16_t)((h << 8) | l); }
+  if (Wire.requestFrom(QMI_ADDR, 12) != 12) return;
+  int16_t v[6]; for (int i = 0; i < 6; i++) { uint8_t l = Wire.read(), h = Wire.read(); v[i] = (int16_t)((h << 8) | l); }
   ax = v[0] / 8192.0f; ay = v[1] / 8192.0f; az = v[2] / 8192.0f;
+  gx = v[3] / 64.0f; gy = v[4] / 64.0f; gz = v[5] / 64.0f;  // grados por segundo
 }
 
 // ---------------------------------------------------------------- WiFi
@@ -752,6 +836,17 @@ void netTask(void *) {
       else fail("No pude hablar con mi cerebro.");
       thinkingNow = false;
       lastPoll = millis();
+    } else if (usageWanted) {
+      usageWanted = false;
+      String host; int port;
+      if (resolveBridge(host, port)) {
+        HTTPClient http; http.setTimeout(20000);
+        if (http.begin("http://" + host + ":" + port + "/usage")) {
+          if (cfgToken.length()) http.addHeader("X-Deskpet-Token", cfgToken);
+          if (http.GET() == 200) { usageJson = http.getString(); usageNew = true; }
+          http.end();
+        }
+      }
     } else if (modelChange) {
       modelChange = false;
       JsonDocument q; q["modelo"] = modelWanted; String body; serializeJson(q, body);
@@ -813,7 +908,7 @@ void handleTouch() {
   if (down) {
     if (!tDown) { tDown = true; tx0 = x; ty0 = y; tStart = now; longFired = false; tSamples = 0; }
     tx = x; ty = y; tSamples++;
-    if (panelOpen) return;
+    if (panelOpen || usageOpen) return;
     touchLooking = true; touchLX = (x - 120) / 100.0f; touchLY = (y - 110) / 100.0f;
     if (!longFired && now - tStart > 450 && abs(tx - tx0) < 18 && abs(ty - ty0) < 18) {
       longFired = true;
@@ -828,8 +923,13 @@ void handleTouch() {
       if (tSamples >= 3 && dy < -60 && ty0 > 120 && abs(dy) > 2 * abs(tx - tx0)) setPanel(false);  // deslizar hacia arriba desde abajo: cerrar
       return;
     }
+    if (usageOpen) {
+      if (tSamples >= 3 && dy > 60 && ty0 < 120 && abs(dy) > 2 * abs(tx - tx0)) setUsage(false);  // deslizar hacia abajo: cerrar
+      return;
+    }
     if (longFired) { stopListen(); return; }
     if (ty0 < 90 && dy > 60 && abs(dy) > 2 * abs(dx) && dur < 900) { setPanel(true); return; }  // deslizar desde arriba: panel
+    if (ty0 > 150 && dy < -60 && abs(dy) > 2 * abs(dx) && dur < 900) { setUsage(true); return; }  // deslizar desde abajo: uso de IA
     if (abs(dx) > 40 || abs(dy) > 40) return;  // otros deslizamientos: nada
     if (dy < -60) { wake(); return; }
     pat();
@@ -884,15 +984,31 @@ void enterSuspend() {
 float shakeScore = 0;
 void handleImu() {
   static uint32_t last = 0;
-  if (!imuOk || millis() - last < 25) return;
+  if (!imuOk || millis() - last < 10) return;
+  float dt = min(0.05f, (millis() - last) / 1000.0f);
   last = millis();
   imuRead();
+  // física de la cabeza: el giro de la placa le da impulso en sentido contrario (inercia)
+  auto dz = [](float w) { return fabsf(w) < 3 ? 0.0f : w; };  // zona muerta para el ruido del giroscopio
+  vYaw += -dz(gy) * 0.0006f; vPitch += dz(gx) * 0.0005f; vRoll += -dz(gz) * 0.0005f;
+  const float k = 38, damp = 5.5f;  // resorte y amortiguación: rebote corto y vivo
+  vYaw += (-k * jYaw - damp * vYaw) * dt;     jYaw += vYaw * dt * 60;
+  vPitch += (-k * jPitch - damp * vPitch) * dt; jPitch += vPitch * dt * 60;
+  vRoll += (-k * jRoll - damp * vRoll) * dt;   jRoll += vRoll * dt * 60;
+  jYaw = constrain(jYaw, -0.45f, 0.45f); jPitch = constrain(jPitch, -0.3f, 0.3f); jRoll = constrain(jRoll, -0.25f, 0.25f);
+  // empujones del acelerómetro: la cabeza se desplaza un poco y vuelve
+  static float pax = ax, pay = ay;
+  vX += (pax - ax) * 90; vY += (ay - pay) * 90; pax = ax; pay = ay;
+  vX += (-k * jX - damp * vX) * dt; jX += vX * dt * 60;
+  vY += (-k * jY - damp * vY) * dt; jY += vY * dt * 60;
+  jX = constrain(jX, -18.0f, 18.0f); jY = constrain(jY, -14.0f, 14.0f);
+  if (fabsf(gx) + fabsf(gy) + fabsf(gz) > 25) lastInteraction = millis();
   float mag = sqrtf(ax * ax + ay * ay + az * az);
   shakeScore = shakeScore * 0.93f + (fabsf(mag - 1) > 0.8f ? 1.0f : 0);
   if (shakeScore > 5) { shakeScore = 0; wake(); react(E_DIZZY, 3500); }
   static float rx = ax, ry = ay;
-  rx = lerpf(rx, ax, 0.01f); ry = lerpf(ry, ay, 0.01f);
-  tiltX = lerpf(tiltX, -(ax - rx) * 2.5f, 0.2f); tiltY = lerpf(tiltY, (ay - ry) * 2.5f, 0.2f);
+  rx = lerpf(rx, ax, 0.004f); ry = lerpf(ry, ay, 0.004f);
+  tiltX = lerpf(tiltX, -(ax - rx) * 3.0f, 0.35f); tiltY = lerpf(tiltY, (ay - ry) * 3.0f, 0.35f);
 }
 
 void petTick() {
@@ -913,6 +1029,7 @@ void petTick() {
   if (timeOk && getLocalTime(&t, 0)) { snprintf(b, sizeof b, "%02d:%02d", t.tm_hour, t.tm_min); lv_label_set_text(lblTime, b); }
   if (batteryPct >= 0) { snprintf(b, sizeof b, "%s%d%%", charging ? LV_SYMBOL_CHARGE " " : "", batteryPct); lv_label_set_text(lblBatt, b); }
   if (panelOpen) updatePanel();
+  static uint32_t lastU = 0; if (usageOpen && now - lastU > 30000) { lastU = now; usageWanted = true; }
 }
 
 void consumeBrain() {
@@ -934,12 +1051,14 @@ void renderFrame() {
   if (listening) e = E_CURIOUS;
   shownExpr = e;
   if (touchLooking) { lookTX = touchLX; lookTY = touchLY; }
-  else if (fabsf(tiltX) > 0.2f || fabsf(tiltY) > 0.2f) { lookTX = constrain(tiltX * 1.5f, -1, 1); lookTY = constrain(tiltY * 1.5f, -1, 1); }
+  else if (fabsf(tiltX) > 0.2f || fabsf(tiltY) > 0.2f) { lookTX = constrain(tiltX * 1.2f, -0.8f, 0.8f); lookTY = constrain(tiltY * 1.2f, -0.8f, 0.8f); }
   else if (now > nextSaccade) { lookTX = frand(-0.5f, 0.5f); lookTY = frand(-0.3f, 0.3f); if (esp_random() % 2) { lookTX = lookTY = 0; } nextSaccade = now + (uint32_t)frand(1500, 4500); }
-  lookX = lerpf(lookX, lookTX, 0.06f); lookY = lerpf(lookY, lookTY, 0.06f);
+  float lk = (fabsf(tiltX) > 0.2f || fabsf(tiltY) > 0.2f || touchLooking) ? 0.22f : 0.06f;
+  lookX = lerpf(lookX, lookTX, lk); lookY = lerpf(lookY, lookTY, lk);
   bounceV += (0 - bounce) * 0.18f; bounceV *= 0.8f; bounce += bounceV;
   uint32_t t0 = micros();
-  if (!panelOpen) { drawSilhouette(e, now); drawOverlays(now); lv_obj_invalidate(faceCanvas); }
+  if (!panelOpen && !usageOpen) { drawSilhouette(e, now); drawOverlays(now); lv_obj_invalidate(faceCanvas); }
+  updateUsage();
   tRender = micros() - t0; frames++;
   bool showSub = now < subUntil && !listening && !speakingNow;
   lv_label_set_text(lblSub, showSub ? subText.c_str() : "");
@@ -966,7 +1085,7 @@ String fmt(const char *f, ...) {
 const char *HELP =
   "status | info | wifi | scan | wifilist | ble on|off | blescan [seg] | sensores | imu | bateria | temp | memoria |"
   " vol <0-100> | volup | voldown | brillo <0-100> | mic on|off | expr <idle|happy|curious|thinking|sleepy|sleep|sad|angry|surprised|love|dizzy> |"
-  " say <texto> | panel abrir|cerrar | beep [hz] [ms] | dormir | despertar | suspender | fps | reiniciar";
+  " say <texto> | panel abrir|cerrar | beep [hz] [ms] | uso abrir|cerrar | modelo [nombre] | dormir | despertar | suspender | fps | reiniciar";
 
 // remote=true: viene del agente de IA (no puede tocar redes guardadas, token ni puerto del bridge)
 String runCmd(String l, bool remote) {
@@ -1030,7 +1149,8 @@ String runCmd(String l, bool remote) {
     return o;
   }
   if (w == "imu" || w == "sensores") {
-    String o = fmt("acelerometro x=%.2f y=%.2f z=%.2f g (inclinacion %s)", ax, ay, az, fabsf(az) > 0.8f ? (az > 0 ? "boca arriba" : "boca abajo") : "parada");
+    String o = fmt("giroscopio x=%.0f y=%.0f z=%.0f dps | acelerometro x=%.2f y=%.2f z=%.2f g", gx, gy, gz, ax, ay, az) + fmt(" (inclinacion %s)", fabsf(az) > 0.8f ? (az > 0 ? "boca arriba" : "boca abajo") : "parada");
+    if (false) o = fmt("acelerometro x=%.2f y=%.2f z=%.2f g (inclinacion %s)", ax, ay, az, fabsf(az) > 0.8f ? (az > 0 ? "boca arriba" : "boca abajo") : "parada");
     if (w == "sensores") o += fmt(" | bateria %d%%%s | temp chip %.1fC | microfono nivel %.2f | tactil %s", batteryPct, charging ? " cargando" : "", temperatureRead(), (float)micLevel, touchOk ? "ok" : "falla");
     return o;
   }
@@ -1050,6 +1170,8 @@ String runCmd(String l, bool remote) {
   if (w == "dormir" || w == "sleep") { pet.asleep = true; applyBrightness(); return "durmiendo"; }
   if (w == "despertar" || w == "wake") { wake(); return "despierto"; }
   if (w == "modelo") { if (!arg.length()) return "modelo actual: " + brainModel + " | opciones: " + modelOpts; modelWanted = arg; modelChange = true; brainModel = arg; return "cambiando modelo a " + arg; }
+  if (w == "fisica") return fmt("jYaw %.3f jPitch %.3f jRoll %.3f jX %.1f jY %.1f | look %.2f %.2f -> %.2f %.2f | tilt %.2f %.2f | gyro %.1f %.1f %.1f", jYaw, jPitch, jRoll, jX, jY, lookX, lookY, lookTX, lookTY, tiltX, tiltY, gx, gy, gz);
+  if (w == "uso") { setUsage(arg != "cerrar"); return usageOpen ? "uso abierto" : "uso cerrado"; }
   if (w == "scroll") { lv_obj_scroll_to_y(pnl, arg.toInt(), LV_ANIM_OFF); return "OK"; }
   if (w == "suspender") { suspendWanted = true; return "suspendiendo (se reactiva con el boton del medio)"; }
   if (w == "fps") { static uint32_t lf = 0, lm = 0; uint32_t n = millis(); String o = fmt("fps %.1f | render %lu us | pantalla %lu us", (frames - lf) * 1000.0f / max(1UL, (unsigned long)(n - lm)), (unsigned long)tRender, (unsigned long)tLvgl); lf = frames; lm = n; return o; }

@@ -20,6 +20,8 @@ Asistente de productividad de escritorio en una Waveshare ESP32-S3-Touch-LCD-1.5
 | Mantener apretada la pantalla | Hablarle, solo si el micrófono está prendido (soltar = envía) |
 | Deslizar hacia abajo desde arriba | Panel: hora, WiFi, cerebro IA, batería, Bluetooth, modelo de IA, volumen, brillo y Suspender |
 | Deslizar hacia arriba (desde abajo) en el panel | Cerrar el panel |
+| Deslizar hacia arriba desde abajo | Uso de IA: Claude Code (bloque de 5 h, hoy, semana), límites de la API del cerebro y estado de Grok |
+| Mover o girar la placa | La cara reacciona con inercia (giroscopio) |
 | Sacudir | Se marea |
 
 La silueta brilla en blanco en reposo, amarillo cuando escucha o habla, y un destello la recorre cuando piensa.
@@ -38,3 +40,7 @@ El firmware original quedó en `../backup_firmware/`.
 ## Control de la placa por el agente
 
 El agente usa la herramienta `placa` (API `POST http://<ip-placa>/cmd` con el token) para: escanear WiFi, activar Bluetooth y escanear dispositivos, leer sensores, batería y temperatura, cambiar volumen, brillo, micrófono, modelo, expresión, abrir el panel, suspender o reiniciar. Por seguridad no puede tocar redes guardadas, el token ni la dirección del bridge (eso solo por USB).
+
+## Agentes de código
+
+Pedile por voz que abra Claude Code (o Grok Build, si tenés su CLI `grok` instalada) en una carpeta de `~/Projects` con una tarea. Deskpet confirma qué va a lanzar y, con tu sí, abre una Terminal nueva con el agente trabajando a la vista.
