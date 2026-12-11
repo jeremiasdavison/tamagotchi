@@ -40,7 +40,7 @@
 #define QMI_ADDR 0x6B
 #define SW 240
 #define SH 240
-#define FW_VERSION "5.3"
+#define FW_VERSION "5.4"
 
 Arduino_DataBus *bus = new Arduino_ESP32SPI(LCD_DC, LCD_CS, LCD_SCK, LCD_MOSI, GFX_NOT_DEFINED);
 Arduino_GFX *panel = new Arduino_ST7789(bus, LCD_RST, 0, true, SW, SH);
@@ -988,21 +988,36 @@ void handleImu() {
   float dt = min(0.05f, (millis() - last) / 1000.0f);
   last = millis();
   imuRead();
-  // física de la cabeza: el giro de la placa le da impulso en sentido contrario (inercia)
-  auto dz = [](float w) { return fabsf(w) < 3 ? 0.0f : w; };  // zona muerta para el ruido del giroscopio
-  vYaw += -dz(gy) * 0.0006f; vPitch += dz(gx) * 0.0005f; vRoll += -dz(gz) * 0.0005f;
-  const float k = 38, damp = 5.5f;  // resorte y amortiguación: rebote corto y vivo
-  vYaw += (-k * jYaw - damp * vYaw) * dt;     jYaw += vYaw * dt * 60;
-  vPitch += (-k * jPitch - damp * vPitch) * dt; jPitch += vPitch * dt * 60;
-  vRoll += (-k * jRoll - damp * vRoll) * dt;   jRoll += vRoll * dt * 60;
+  // giroscopio: se le resta el sesgo, que se recalibra solo mientras la placa está quieta
+  static float bgx = 0, bgy = 0, bgz = 0; static bool biasInit = false;
+  if (!biasInit) { bgx = gx; bgy = gy; bgz = gz; biasInit = true; }
+  float rgx = gx - bgx, rgy = gy - bgy, rgz = gz - bgz;
+  if (fabsf(rgx) < 4 && fabsf(rgy) < 4 && fabsf(rgz) < 4) { bgx += rgx * 0.02f; bgy += rgy * 0.02f; bgz += rgz * 0.02f; }
+  auto dz = [](float w) { return fabsf(w) < 3 ? 0.0f : (w > 0 ? w - 3 : w + 3); };  // zona muerta
+  // impulso proporcional al ángulo que giró la placa en este intervalo (la cabeza "se queda atrás")
+  const float KG = 0.16f;
+  vYaw += -dz(rgy) * dt * KG; vPitch += dz(rgx) * dt * KG; vRoll += -dz(rgz) * dt * KG * 0.8f;
+  // acelerómetro filtrado: solo empujones reales mueven la cabeza
+  static float fax = ax, fay = ay;
+  float nax = lerpf(fax, ax, 0.3f), nay = lerpf(fay, ay, 0.3f);
+  float dax = nax - fax, day = nay - fay; fax = nax; fay = nay;
+  if (fabsf(dax) < 0.02f) dax = 0; if (fabsf(day) < 0.02f) day = 0;
+  vX += -dax * 260; vY += day * 260;
+  // resorte amortiguado, integrado en pasos fijos de 5 ms (estable con cualquier fps)
+  const float K = 60, C = 6.5f;
+  int steps = max(1, (int)ceilf(dt / 0.005f)); float h = dt / steps;
+  for (int i = 0; i < steps; i++) {
+    vYaw += (-K * jYaw - C * vYaw) * h;     jYaw += vYaw * h;
+    vPitch += (-K * jPitch - C * vPitch) * h; jPitch += vPitch * h;
+    vRoll += (-K * jRoll - C * vRoll) * h;   jRoll += vRoll * h;
+    vX += (-K * jX - C * vX) * h;           jX += vX * h;
+    vY += (-K * jY - C * vY) * h;           jY += vY * h;
+  }
   jYaw = constrain(jYaw, -0.45f, 0.45f); jPitch = constrain(jPitch, -0.3f, 0.3f); jRoll = constrain(jRoll, -0.25f, 0.25f);
-  // empujones del acelerómetro: la cabeza se desplaza un poco y vuelve
-  static float pax = ax, pay = ay;
-  vX += (pax - ax) * 90; vY += (ay - pay) * 90; pax = ax; pay = ay;
-  vX += (-k * jX - damp * vX) * dt; jX += vX * dt * 60;
-  vY += (-k * jY - damp * vY) * dt; jY += vY * dt * 60;
-  jX = constrain(jX, -18.0f, 18.0f); jY = constrain(jY, -14.0f, 14.0f);
-  if (fabsf(gx) + fabsf(gy) + fabsf(gz) > 25) lastInteraction = millis();
+  jX = constrain(jX, -16.0f, 16.0f); jY = constrain(jY, -12.0f, 12.0f);
+  vYaw = constrain(vYaw, -6.0f, 6.0f); vPitch = constrain(vPitch, -6.0f, 6.0f); vRoll = constrain(vRoll, -6.0f, 6.0f);
+  vX = constrain(vX, -300.0f, 300.0f); vY = constrain(vY, -300.0f, 300.0f);
+  if (fabsf(rgx) + fabsf(rgy) + fabsf(rgz) > 25) lastInteraction = millis();
   float mag = sqrtf(ax * ax + ay * ay + az * az);
   shakeScore = shakeScore * 0.93f + (fabsf(mag - 1) > 0.8f ? 1.0f : 0);
   if (shakeScore > 5) { shakeScore = 0; wake(); react(E_DIZZY, 3500); }
