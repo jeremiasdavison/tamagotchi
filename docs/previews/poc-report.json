@@ -1,0 +1,61 @@
+{
+  "display": {
+    "width": 240,
+    "height": 240,
+    "color": "RGB565",
+    "controller": "ST7789"
+  },
+  "mesh": {
+    "seed": 1,
+    "points": 1120,
+    "edges": 2706,
+    "feature_edges": 240,
+    "fills_5x5": 915,
+    "lines": 2574,
+    "gfx_calls": 3489,
+    "clear_px": 57600,
+    "spi_bytes_full_canvas": 115200,
+    "trig_calls": 6,
+    "strand_pair_checks": 2415,
+    "budget_ms_if_5us_per_gfx_call": 34.15,
+    "budget_ms_if_30us_per_gfx_call": 121.37,
+    "frame_budget_ms_30fps": 33.33,
+    "host_build_s": 0.018,
+    "host_render_s": {
+      "idle": 0.021,
+      "listening": 0.021,
+      "thinking": 0.021
+    },
+    "note": "host_render_s es CPython, no la ESP32. El presupuesto en ms es un modelo: 0,05 µs/px de clear, N µs por fillRect o drawLine, 0,12 µs/byte de SPI."
+  },
+  "designs": {
+    "bolsillo": {
+      "shapes": 24,
+      "dirty_spi_bytes": 19200,
+      "full_spi_bytes": 115200,
+      "budget_ms_dirty": 2.5,
+      "budget_ms_full_flush": 14.02
+    },
+    "modulo": {
+      "shapes": 40,
+      "dirty_spi_bytes": 256,
+      "full_spi_bytes": 115200,
+      "budget_ms_dirty": 0.35,
+      "budget_ms_full_flush": 14.14
+    },
+    "cristal": {
+      "shapes": 36,
+      "dirty_spi_bytes": 12000,
+      "full_spi_bytes": 115200,
+      "budget_ms_dirty": 1.73,
+      "budget_ms_full_flush": 14.11
+    }
+  },
+  "session": [
+    "boot ",
+    "tap -> ['pat'] cara=happy",
+    "swipe panel -> ['panel_open']",
+    "cerrar panel -> ['panel_close']",
+    "long press -> ['listen_start', 'listen_stop'] cara=curious"
+  ]
+}

@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <title>Deskpet — tres caras</title>
+  <style>
+    body { margin: 0; background: #141414; color: #e6e6e2; font: 14px/1.45 ui-monospace, Menlo, monospace; }
+    main { max-width: 1040px; margin: 0 auto; padding: 28px 20px 48px; }
+    h1 { font-size: 18px; font-weight: 600; margin: 0 0 8px; }
+    p { color: #9a9a94; max-width: 62ch; }
+    h2 { font-size: 13px; letter-spacing: 0.04em; text-transform: uppercase; color: #f5c418; margin: 28px 0 12px; }
+    .row { display: flex; flex-wrap: wrap; gap: 16px; }
+    figure { margin: 0; }
+    img.face { width: 240px; height: 240px; image-rendering: pixelated; image-rendering: crisp-edges; background: #000; }
+    figcaption { margin-top: 6px; color: #bdbdb6; }
+    img.sheet { width: min(100%, 960px); height: auto; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Deskpet, 240×240</h1>
+  <p>La primera columna es la malla que corre hoy en la ESP32-S3. Las otras tres son propuestas dibujadas a la resolución del ST7789, sin antialiasing. Cada archivo PNG mide 240×240.</p>
+  <h2>Hoja</h2>
+  <img class="sheet" src="comparacion.png" alt="Comparación a 2×: actual, bolsillo, módulo y cristal, en reposo, escucha y piensa">
+  <h2>Reposo</h2>
+  <div class="row">
+    <figure><img class="face" src="actual-idle.png" alt="Malla actual en reposo"><figcaption>actual</figcaption></figure>
+    <figure><img class="face" src="bolsillo-idle.png" alt="Bolsillo en reposo"><figcaption>bolsillo</figcaption></figure>
+    <figure><img class="face" src="modulo-idle.png" alt="Módulo en reposo"><figcaption>módulo</figcaption></figure>
+    <figure><img class="face" src="cristal-idle.png" alt="Cristal en reposo"><figcaption>cristal</figcaption></figure>
+  </div>
+  <h2>Escucha</h2>
+  <div class="row">
+    <figure><img class="face" src="actual-listening.png" alt="Malla actual escuchando"><figcaption>actual</figcaption></figure>
+    <figure><img class="face" src="bolsillo-listening.png" alt="Bolsillo escuchando"><figcaption>bolsillo</figcaption></figure>
+    <figure><img class="face" src="modulo-listening.png" alt="Módulo escuchando"><figcaption>módulo</figcaption></figure>
+    <figure><img class="face" src="cristal-listening.png" alt="Cristal escuchando"><figcaption>cristal</figcaption></figure>
+  </div>
+  <h2>Aviso (3 mails)</h2>
+  <div class="row">
+    <figure><img class="face" src="bolsillo-alert.png" alt="Bolsillo con aviso de mail"><figcaption>bolsillo</figcaption></figure>
+    <figure><img class="face" src="modulo-alert.png" alt="Módulo con aviso de mail"><figcaption>módulo</figcaption></figure>
+    <figure><img class="face" src="cristal-alert.png" alt="Cristal con aviso de mail"><figcaption>cristal</figcaption></figure>
+  </div>
+</main>
+</body>
+</html>

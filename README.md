@@ -44,3 +44,16 @@ El agente usa la herramienta `placa` (API `POST http://<ip-placa>/cmd` con el to
 ## Agentes de código
 
 Pedile por voz que abra Claude Code (o Grok Build, si tenés su CLI `grok` instalada) en una carpeta de `~/Projects` con una tarea. Deskpet confirma qué va a lanzar y, con tu sí, abre una Terminal nueva con el agente trabajando a la vista.
+
+## Sin la placa
+
+El paquete `host/` corre gestos, expresiones, el contrato del bridge y las tres caras propuestas, y vuelca PNGs de 240×240 en `docs/previews/`.
+
+```bash
+cd host
+python3 -m pip install -r requirements.txt
+python3 -m pytest -q
+python3 poc.py
+```
+
+Mapa del render y por qué se siente lento: `docs/ARQUITECTURA.md`. Las tres caras: `docs/DISENO.md`. Composio y un agente de Cursor en la nube: `docs/INTEGRACIONES.md`.
