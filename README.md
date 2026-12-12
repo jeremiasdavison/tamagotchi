@@ -39,6 +39,10 @@ Desde la Mac: `curl -XPOST localhost:8788/say -d '{"text":"hola"}'`
 `cd firmware && pio run -t upload`. Consola serie: `status`, `scan`, `wifilist`, `vol 0-100`, `mode human|eyes`, `expr <nombre>`, `ask <texto>`.
 El firmware original quedó en `../backup_firmware/`.
 
+## Actualizaciones por WiFi
+
+La placa se actualiza sola desde los releases de GitHub, siempre con tu confirmación y con vuelta atrás automática si la versión nueva falla. Cómo funciona, comandos y **cómo recuperarla por USB si todo falla**: [`docs/OTA.md`](docs/OTA.md).
+
 ## Control de la placa por el agente
 
 El agente usa la herramienta `placa` (API `POST http://<ip-placa>/cmd` con el token) para: escanear WiFi, activar Bluetooth y escanear dispositivos, leer sensores, batería y temperatura, cambiar volumen, brillo, micrófono, modelo, expresión, abrir el panel, suspender o reiniciar. Por seguridad no puede tocar redes guardadas, el token ni la dirección del bridge (eso solo por USB).

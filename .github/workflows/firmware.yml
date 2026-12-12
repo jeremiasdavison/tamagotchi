@@ -1,0 +1,88 @@
+name: firmware
+
+# Compila el firmware en cada push a main y lo publica como release (firmware.bin + firmware.json + SHA-256).
+# La placa consulta https://github.com/<repo>/releases/latest/download/firmware.json (ver firmware/src/ota.cpp).
+on:
+  push:
+    branches: [main]
+    paths: ["firmware/**", ".github/workflows/firmware.yml"]
+  pull_request:
+    paths: ["firmware/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: firmware-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ hashFiles('firmware/platformio.ini') }}
+      - run: pip install platformio
+
+      - name: Versión
+        id: v
+        run: |
+          VERSION=$(sed -n 's/^#define FW_VERSION "\(.*\)"/\1/p' firmware/src/main.cpp)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "build=${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Compilar
+        working-directory: firmware
+        env:
+          PLATFORMIO_BUILD_FLAGS: -DFW_BUILD=${{ steps.v.outputs.build }} -DFW_COMMIT=\"${{ steps.v.outputs.commit }}\"
+        run: pio run
+
+      - name: Manifiesto y SHA-256
+        if: github.event_name != 'pull_request'
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          mkdir -p dist
+          cp firmware/.pio/build/deskpet/firmware.bin dist/firmware.bin
+          cd dist
+          SHA=$(sha256sum firmware.bin | cut -d' ' -f1)
+          echo "$SHA  firmware.bin" > firmware.bin.sha256
+          SIZE=$(stat -c %s firmware.bin)
+          # "Cambios" = asuntos de los commits del push (lo que la placa lee en voz alta antes de pedir el sí)
+          if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$BEFORE" 2>/dev/null; then
+            RANGE="$BEFORE..${{ github.sha }}"
+          else RANGE="-1 ${{ github.sha }}"; fi
+          NOTES=$(git log --no-merges --format='%s' $RANGE | head -5 | paste -sd';' - | cut -c1-300)
+          TAG="fw-${{ steps.v.outputs.build }}"
+          jq -n --arg board deskpet --arg version "${{ steps.v.outputs.version }}" --argjson build ${{ steps.v.outputs.build }} \
+            --arg commit "${{ steps.v.outputs.commit }}" --arg sha "$SHA" --argjson size "$SIZE" --arg notes "$NOTES" \
+            --arg url "https://github.com/${{ github.repository }}/releases/download/$TAG/firmware.bin" \
+            '{board:$board,version:$version,build:$build,commit:$commit,sha256:$sha,size:$size,notes:$notes,url:$url}' > firmware.json
+          cat firmware.json
+          echo "tag=$TAG" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: firmware-${{ steps.v.outputs.build }}
+          path: dist/*
+
+      - name: Publicar release
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$tag" dist/firmware.bin dist/firmware.json dist/firmware.bin.sha256 \
+            --title "Firmware ${{ steps.v.outputs.version }} (build ${{ steps.v.outputs.build }})" \
+            --notes "Commit ${{ steps.v.outputs.commit }}. SHA-256: $(cut -d' ' -f1 dist/firmware.bin.sha256)" \
+            --target "${{ github.sha }}" --latest
