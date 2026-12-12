@@ -46,7 +46,7 @@ export class DeskpetHub extends DurableObject<Env> {
       return json(404, {});
     } catch (err) {
       console.error(JSON.stringify({ event: "deskpet_error", message: err instanceof Error ? err.message : "error" }));
-      return json(200, { reply: "Se me trabó el cerebro.", expression: "dizzy" });
+      return json(200, { reply: "Se me trabó el cerebro.", expression: "dizzy", error: err instanceof Error ? err.message.slice(0, 300) : "error" });
     }
   }
 
@@ -218,6 +218,13 @@ export class DeskpetHub extends DurableObject<Env> {
       composio: Boolean(this.env.COMPOSIO_API_KEY),
       herramientas_composio: 0,
       speech_on_poll: false,
+      // solo si cada clave está cargada y no vacía (nunca el valor)
+      claves: {
+        openai: Boolean((this.env.OPENAI_API_KEY || "").trim()),
+        xai: Boolean((this.env.XAI_API_KEY || "").trim()),
+        composio: Boolean((this.env.COMPOSIO_API_KEY || "").trim()),
+        cursor: Boolean((this.env.CURSOR_API_KEY || "").trim()),
+      },
     });
   }
 

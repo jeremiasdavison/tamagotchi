@@ -131,7 +131,7 @@ export async function completeTurn(
       ...(provider.name === "openai" && provider.model.startsWith("gpt-5") ? { reasoning_effort: "none" } : {}),
     }),
   });
-  if (!res.ok) throw new Error(`llm ${res.status}`);
+  if (!res.ok) throw new Error(`llm ${res.status}: ${(await res.text()).slice(0, 240)}`);
   const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
   return parseTurn(data.choices?.[0]?.message?.content || "");
 }
