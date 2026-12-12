@@ -49,17 +49,17 @@ def test_finished_run_becomes_a_short_card():
         },
         agent_url="https://cursor.com/agents/bc-1",
     )
-    assert card["say"] == "El agente terminó."
+    assert "say" not in card
+    assert "audio" not in card
     assert card["card"]["pr"].endswith("/pull/9")
-    assert card["expression"] == "happy"
+    assert card["card"]["status"] == "FINISHED"
     assert len(card["card"]["summary"]) <= 140
 
 
 def test_running_run_does_not_speak():
     card = summarize_for_device({"status": "RUNNING"})
     assert "say" not in card
-    assert card["expression"] == "thinking"
-    assert card["wake"] is False
+    assert card["card"]["status"] == "RUNNING"
 
 
 def test_quiet_hours_match_the_firmware_night_window():
@@ -74,7 +74,8 @@ def test_proactive_plan_is_read_only_and_rate_limited():
     assert "GMAIL_GET_LABEL" in tools
     assert "GMAIL_FETCH_EMAILS" in tools
     assert "GRANOLA_MCP_LIST_MEETINGS" in tools
-    assert first.speak is True
+    assert first.speak is False
+    assert first.reason == "tarjeta muda"
     for r in first.reads:
         assert r["toolkit"] in CONNECTED
         assert r["toolkit"] not in NOT_CONNECTED

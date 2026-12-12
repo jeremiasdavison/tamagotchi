@@ -1,13 +1,15 @@
 # Composio y un agente de Cursor, sin meterlos en la ESP32
 
-La placa tiene ~115 KB de framebuffer, un buffer de grabación de 384 KB en PSRAM y un solo token en NVS. No debe guardar OAuth, ni abrir una sesión MCP, ni recibir webhooks: está detrás del NAT de tu casa y el TLS de diez proveedores no entra en el presupuesto de RAM ni en el de atención. El bridge de la Mac ya es ese borde. Las dos integraciones se cuelgan de ahí, y la placa se entera por el `GET /poll` que ya hace cada 15 s.
+La placa tiene ~115 KB de framebuffer, un buffer de grabación de 384 KB en PSRAM y un solo token en NVS. No guarda OAuth ni abre una sesión MCP. El borde es el Worker en `worker/` (HTTPS). El bridge de la Mac queda como respaldo si `bridge` en la NVS no empieza con `https://`: ahí sigue el descubrimiento mDNS.
+
+`GET /poll` no habla. Devuelve `{}` o `{ "card": { "kind", "title", "count" } }`. La placa guarda la tarjeta, prende el punto naranja y no llama a TTS. Deslizar a la derecha abre la lista. `/listen` y `/brain` sí pueden hablar: son un pedido explícito.
 
 Lo que hay hoy en `bridge/bridge.py`:
 
 - `McpLink` (`bridge/mcp_link.py`) mantiene un HTTP streamable contra `COMPOSIO_MCP_URL`, con `COMPOSIO_API_KEY` como Bearer.
 - Esas herramientas entran al modelo **solo en `think_grok`**, con prefijo `composio__`. El camino de Anthropic usa la lista fija `TOOLS` y no las ve. El test `test_composio_tools_are_only_injected_on_the_grok_path` traba esa diferencia.
 - `composio.wait(0.1)` espera 100 ms. Si el MCP todavía no listó herramientas, ese turno sale sin ellas.
-- `GET /poll` entrega `{say, expression, wake}` y, si hay audio, `audio` + `audio_rate`. El firmware descarta un JSON que no traiga reply, expresión, effects, sleep o wake. Una tarjeta sola (`card`) **no se muestra**. `firmware_will_deliver` en el simulador copia esa regla.
+- `GET /poll` del bridge de la Mac ahora también devuelve solo `{card}` y no adjunta audio. El camino viejo que hablaba los recordatorios quedó afuera.
 
 ## Qué está conectado en Composio
 
@@ -29,24 +31,19 @@ Los MCP que se ven dentro de Cursor (Calendar, Slack, Notion, etc.) son otra cue
 ## Arquitectura
 
 ```
-ESP32  --GET /poll cada 15 s-->  bridge (Mac, :8787)
-                                 |-- McpLink --> Composio (Gmail, GitHub, Granola)
-                                 |-- POST https://api.cursor.com/v1/agents
-                                 `-- POST /hook/cursor   (solo si el bridge es alcanzable por HTTPS)
+ESP32  --HTTPS, X-Deskpet-Token o Bearer-->  worker/  (Durable Object + KV + cron)
+                                              |-- Gmail / Granola, solo lectura, cada 5 / 15 min
+                                              `-- GET https://api.cursor.com/v1/agents/{id}/runs/{runId}
+ESP32  --HTTP mDNS, solo si no hay URL https-->  bridge/bridge.py en la Mac
 ```
 
-La placa manda un estado chico (`X-Deskpet-State` / el JSON de `/brain`) y recibe una frase de menos de 200 caracteres, una expresión, y de ahora en más una tarjeta:
+Un aviso proactivo es únicamente esto:
 
 ```json
-{
-  "say": "Tenés 3 mails sin leer.",
-  "expression": "curious",
-  "wake": false,
-  "card": {"kind": "mail", "count": 3, "title": "Factura de la luz"}
-}
+{ "card": { "kind": "mail", "count": 3, "title": "Factura de la luz" } }
 ```
 
-`say` puede faltar: la tarjeta se dibuja y la placa no habla. Eso requiere el cambio de firmware del apartado de abajo. Hasta entonces, si se manda `expression`, la cara reacciona y el texto de la tarjeta se pierde.
+Sin `say`, sin `audio`, sin `wake`. Si un cliente viejo manda `say` y `audio` en `/poll`, el firmware los convierte en tarjeta y no reproduce el audio.
 
 ### Lazo proactivo (en el bridge, no en la placa)
 
@@ -55,9 +52,9 @@ La placa manda un estado chico (`X-Deskpet-State` / el JSON de `/brain`) y recib
 - De noche (23 a 7, la misma ventana que `petTick`) no se consulta nada.
 - Gmail como máximo cada 5 minutos: `GMAIL_GET_LABEL` con `id=UNREAD` y `user_id=me`. Solo si el conteo cambió, `GMAIL_FETCH_EMAILS` con `query=is:unread`, `max_results=1`, `verbose=false`, `include_payload=false`. No se baja el cuerpo.
 - Granola cada 15 minutos: `GRANOLA_MCP_LIST_MEETINGS`. El schema completo no vino en la búsqueda; hay que resolver los argumentos con `list_tools` la primera vez y cachearlos. No inventar campos.
-- GitHub está conectado y **no** entra al lazo. Sirve cuando lo pedís por voz. Un listado de notificaciones se suma cuando el slug de lectura esté confirmado.
-- Voz como máximo cada 30 minutos. Entre medio, tarjeta muda. El plan devuelve `speak=false` con el motivo `tarjeta muda`.
-- Allowlist cerrada. El lazo no puede llamar nada que envíe, borre o pague. Eso sigue detrás del "sí" que el system prompt ya pide para `composio__COMPOSIO_MULTI_EXECUTE_TOOL`.
+- GitHub está conectado y no entra al lazo. Sirve cuando lo pedís por voz.
+- El plan devuelve siempre `speak=false`. El motivo, cuando hay lecturas, es `tarjeta muda`.
+- Allowlist cerrada. El cron no puede enviar, borrar ni pagar.
 
 Rate limit: Composio cobra y limita por cuenta. Un `GET` de label cada 5 minutos son ~288 lecturas por día de Gmail, más una de Granola cada 15 minutos. No hay webhook de Gmail en este diseño a propósito: el poll del bridge alcanza para un aparato de escritorio, y un trigger de Composio exigiría una URL pública. Si más adelante el bridge vive en un lado con HTTPS, el trigger empuja a la misma bandeja en vez de acortar el poll.
 
@@ -69,9 +66,9 @@ Rate limit: Composio cobra y limita por cuenta. Un `GET` de label cada 5 minutos
 - Confirmar en voz alta antes de mandar, borrar o pagar. El lazo proactivo ni siquiera tiene esas herramientas cargadas.
 - Horario de sueño: ni consulta ni habla.
 
-### Cambio mínimo en el firmware (cuando haya placa)
+### Firmware
 
-En `deliver()`, si viene `card` y no hay `say`, no llamar a `say()`: guardar el struct y dibujarlo en `drawOverlays` como una franja (los PNG `*-alert.png` son el layout). Seguir poniendo `resReady` cuando hay `card`. Hasta ese parche, el bridge puede mandar `say` corto y la placa habla el aviso, que es el comportamiento actual de los recordatorios.
+`deliver(doc, proactive)` con `proactive=true` solo en `GET /poll`. Guarda la tarjeta en un buffer de 6 y sube `infoUnread`. No pone `resReady`, no llama a `playUrl`. El punto naranja de Bolsillo sale de `infoUnread`. Abrir la lista (swipe a la derecha, o `info abrir`) lo baja a cero. El deploy del Worker y el comando `bridge https://…` están en `worker/README.md`.
 
 ## Agente de Cursor en la nube
 
@@ -122,11 +119,7 @@ Cada 20–30 s, fuera del turno de voz, el bridge hace `GET /v1/agents/{agentId}
 
 Estados activos: `CREATING`, `RUNNING`, `WAITING_FOR_BACKGROUND_WORK`. Terminales: `FINISHED`, `ERROR`, `CANCELLED`, `EXPIRED`.
 
-`summarize_for_device()` lo aplasta a una tarjeta:
-
-- `RUNNING` → expresión `thinking`, sin `say` (no hablar cada poll).
-- `FINISHED` → `say` "El agente terminó.", expresión `happy`, `wake: true`, y en `card` la rama, `prUrl` y como máximo 140 caracteres de `result`.
-- `ERROR` / `EXPIRED` / `CANCELLED` → una frase y expresión `sad`.
+`summarize_for_device()` devuelve solo `{card}`. No hay `say` ni `wake`. `RUNNING` y `FINISHED` se leen en la lista, con la rama, el `prUrl` y como máximo 140 caracteres de `result`.
 
 Eso entra en la misma bandeja que `/say`. La placa lo recibe en el `/poll` de los 15 s. No hace falta SSE en la ESP32: `GET /v1/agents/{id}/runs/{runId}/stream` se puede usar desde el bridge si se quiere el texto antes, y publicar una sola tarjeta al final.
 

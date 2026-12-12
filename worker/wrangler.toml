@@ -1,0 +1,40 @@
+name = "deskpet-bridge"
+main = "src/index.ts"
+compatibility_date = "2026-12-12"
+compatibility_flags = ["nodejs_compat"]
+
+# Logs y traces. El muestreo de traces queda bajo para no pagar de más.
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 0.01
+
+# AUDIO se aprovisiona en el primer deploy (wrangler 4). El PCM de una frase
+# no entra en un valor de Durable Object (128 KiB).
+[[kv_namespaces]]
+binding = "AUDIO"
+
+[[durable_objects.bindings]]
+name = "DESKPET"
+class_name = "DeskpetHub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["DeskpetHub"]
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+[vars]
+COMPOSIO_BASE = "https://backend.composio.dev"
+COMPOSIO_USER_ID = "default"
+LLM_MODEL = "grok-4.7"
+
+[secrets]
+required = ["DESKPET_TOKEN", "XAI_API_KEY", "OPENAI_API_KEY", "COMPOSIO_API_KEY", "CURSOR_API_KEY"]

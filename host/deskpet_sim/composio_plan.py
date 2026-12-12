@@ -36,7 +36,6 @@ GRANOLA_MEETINGS = {
     "note": "El schema completo no vino en la búsqueda. Resolver argumentos con list_tools antes de llamar.",
 }
 
-VOICE_COOLDOWN_S = 30 * 60
 GMAIL_EVERY_S = 5 * 60
 GRANOLA_EVERY_S = 15 * 60
 
@@ -80,11 +79,9 @@ def plan(
             reads.append(dict(GMAIL_LATEST))
     if now_s - state.last_granola >= GRANOLA_EVERY_S:
         reads.append(dict(GRANOLA_MEETINGS))
-    speak = bool(reads) and (now_s - state.last_spoken) >= VOICE_COOLDOWN_S
-    why = "lectura" if reads else "todavía no toca"
-    if reads and not speak:
-        why = "tarjeta muda: la voz habló hace poco"
-    return ProactivePlan(reads=reads, speak=speak, reason=why)
+    # Jeremías no quiere que la placa hable si no le preguntó. El lazo solo deja tarjetas.
+    why = "tarjeta muda" if reads else "todavía no toca"
+    return ProactivePlan(reads=reads, speak=False, reason=why)
 
 
 def card_from_unread(count: int, subject: str = "") -> dict:

@@ -115,6 +115,7 @@ class Scene:
     blink: bool = False
     mail_count: int = 0
     mail_title: str = ""
+    unread: int = 0
 
     @property
     def clock(self) -> str:
@@ -165,6 +166,8 @@ def render_bolsillo(sc: Scene) -> np.ndarray:
     filled = max(1, round(12 * sc.battery / 100))
     rect(img, bx + 2, 12, filled, 4, ink)
     rect(img, bx - 10, 11, 6, 6, orange if sc.bridge else ink)
+    if sc.unread:
+        rect(img, 188, 10, 8, 8, orange)
 
     cx, cy, r = 120, 122, 58
     listening = sc.mode == "listening"

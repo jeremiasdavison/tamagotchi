@@ -18,20 +18,34 @@ def authorized(ip: str, header: str | None, token: str) -> bool:
     return ip in LOCALHOST or header == token
 
 
-def firmware_will_deliver(msg: dict) -> bool:
-    """True si `deliver()` marcaría resReady. No mira `card`."""
-    reply = msg.get("reply") or msg.get("say") or ""
-    expr = msg.get("expression") or ""
-    effects = msg.get("effects") or {}
-    return bool(
-        reply
-        or expr
-        or effects.get("hunger")
-        or effects.get("energy")
-        or effects.get("mood")
-        or msg.get("sleep")
-        or msg.get("wake")
-    )
+def ingest_poll(msg: dict | None) -> dict:
+    """Qué hace la placa con un cuerpo de GET /poll.
+
+    Nunca hay voz. Una `card` sola se guarda. Si el JSON viejo trae `say`
+    o `audio` (el bridge de la Mac antes hablaba los recordatorios), el
+    texto pasa a ser una tarjeta y el audio se tira.
+    """
+    if not msg:
+        return {"speech": False, "audio": False, "cards": [], "badge": False}
+    cards: list[dict] = []
+    card = msg.get("card")
+    if isinstance(card, dict):
+        cards.append({
+            "kind": card.get("kind") or "note",
+            "title": card.get("title") or card.get("summary") or "",
+            "count": int(card.get("count") or 0),
+        })
+    else:
+        text = msg.get("say") or msg.get("reply") or ""
+        if text:
+            cards.append({"kind": "note", "title": text, "count": 0})
+    return {"speech": False, "audio": False, "cards": cards, "badge": bool(cards)}
+
+
+def ingest_explicit(msg: dict) -> dict:
+    """Respuesta a /listen o /brain: él preguntó, así que puede haber voz."""
+    text = msg.get("say") or msg.get("reply") or ""
+    return {"speech": bool(text or msg.get("audio")), "audio": bool(msg.get("audio"))}
 
 
 @dataclass
@@ -41,15 +55,13 @@ class Bridge:
     reminders: list[dict] = field(default_factory=list)
 
     def say(self, text: str, expression: str = "happy", wake: bool = True, card: dict | None = None) -> None:
-        item = {"say": text, "expression": expression, "wake": wake}
-        if card:
-            item["card"] = card
-        self.outbox.append(item)
+        """Encola un aviso mudo. `expression` y `wake` se ignoran: /poll no habla."""
+        del expression, wake
+        self.outbox.append({"card": card or {"kind": "note", "title": text, "count": 0}})
 
     def enqueue_card(self, card: dict, expression: str = "curious") -> None:
-        """Aviso silencioso. El firmware actual lo tira si no hay say/expression útiles.
-        Con expression != "" sí cambia la cara, pero no dibuja la tarjeta."""
-        self.outbox.append({"expression": expression, "card": card, "wake": False})
+        del expression
+        self.outbox.append({"card": card})
 
     def due_reminders(self, now: datetime) -> None:
         due = [r for r in self.reminders if r["cuando"] <= now]
@@ -57,7 +69,7 @@ class Bridge:
             return
         self.reminders = [r for r in self.reminders if r not in due]
         for r in due:
-            self.outbox.append({"say": "Le recuerdo: " + r["texto"], "expression": "surprised", "wake": True})
+            self.outbox.append({"card": {"kind": "reminder", "title": r["texto"], "count": 0}})
 
     def poll(self, now: datetime | None = None) -> dict:
         if now is not None:

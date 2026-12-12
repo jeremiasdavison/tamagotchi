@@ -70,3 +70,25 @@ def test_panel_closes_with_an_upward_swipe_from_below():
 def test_tap_while_panel_is_open_does_not_pat():
     p = Pointer(panel_open=True)
     assert tap(p, 5000) == []
+
+
+def test_swipe_right_opens_info():
+    p = Pointer()
+    ev = swipe(p, 5000, 30, 120, 180, 130)
+    assert ev[-1] == "info_open"
+    assert "pat" not in ev
+
+
+def test_swipe_left_or_tap_closes_info():
+    p = Pointer(info_open=True)
+    assert swipe(p, 5000, 200, 120, 40, 120)[-1] == "info_close"
+    p2 = Pointer(info_open=True)
+    assert tap(p2, 5000) == ["info_close"]
+
+
+def test_long_press_does_not_listen_while_info_is_open():
+    p = Pointer(info_open=True)
+    ev = []
+    for i in range(8):
+        ev += p.step(5000 + i * 80, True, 120, 120)
+    assert "listen_start" not in ev

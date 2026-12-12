@@ -16,6 +16,7 @@ class Pointer:
     mic_enabled: bool = True
     panel_open: bool = False
     usage_open: bool = False
+    info_open: bool = False
     boot_guard_ms: int = 4000
     _down: bool = False
     _x0: int = 0
@@ -42,7 +43,7 @@ class Pointer:
                 self._samples = 0
             self._x, self._y = x, y
             self._samples += 1
-            if self.panel_open or self.usage_open:
+            if self.panel_open or self.usage_open or self.info_open:
                 self.looking = False
                 return out
             self.looking = True
@@ -74,6 +75,13 @@ class Pointer:
             if self._samples >= 3 and dy > 60 and self._y0 < 120 and abs(dy) > 2 * abs(dx):
                 out.append("usage_close")
             return out
+        if self.info_open:
+            # Deslizar a la izquierda, o un toque, cierra los avisos.
+            if dx < -60 and abs(dx) > 2 * abs(dy):
+                out.append("info_close")
+            elif abs(dx) <= 40 and abs(dy) <= 40:
+                out.append("info_close")
+            return out
         if self._long:
             out.append("listen_stop")
             return out
@@ -82,6 +90,9 @@ class Pointer:
             return out
         if self._y0 > 150 and dy < -60 and abs(dy) > 2 * abs(dx) and dur < 900:
             out.append("usage_open")
+            return out
+        if dx > 60 and abs(dx) > 2 * abs(dy) and dur < 900:
+            out.append("info_open")
             return out
         if abs(dx) > 40 or abs(dy) > 40:
             # El `wake()` por dy < -60 del firmware queda después de este return:

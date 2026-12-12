@@ -73,23 +73,14 @@ def summarize_for_device(run: dict[str, Any], agent_url: str = "") -> dict[str, 
     result = (run.get("result") or "").strip().replace("\n", " ")
     if len(result) > 140:
         result = result[:137] + "..."
-    expr = "happy" if status == "FINISHED" else ("sad" if status in ("ERROR", "EXPIRED", "CANCELLED") else "thinking")
-    say = ""
-    if status == "FINISHED":
-        say = "El agente terminó."
-    elif status in ("ERROR", "EXPIRED"):
-        say = "El agente se frenó."
-    elif status == "CANCELLED":
-        say = "Cancelé el agente."
     card = {
         "kind": "cursor",
         "status": status,
+        "title": result or status,
         "branch": branch,
         "pr": pr,
         "summary": result,
         "url": agent_url,
     }
-    out: dict[str, Any] = {"expression": expr, "card": card, "wake": status in TERMINAL}
-    if say:
-        out["say"] = say
-    return out
+    # Sin say, sin audio, sin wake: el poll no dispara voz.
+    return {"card": card}

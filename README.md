@@ -21,6 +21,8 @@ Asistente de productividad de escritorio en una Waveshare ESP32-S3-Touch-LCD-1.5
 | Deslizar hacia abajo desde arriba | Panel: hora, WiFi, cerebro IA, batería, Bluetooth, modelo de IA, volumen, brillo y Suspender |
 | Deslizar hacia arriba (desde abajo) en el panel | Cerrar el panel |
 | Deslizar hacia arriba desde abajo | Uso de IA: Claude Code (bloque de 5 h, hoy, semana), límites de la API del cerebro y estado de Grok |
+| Deslizar hacia la derecha | Avisos mudos (mails, recordatorios, agente). Un punto naranja aparece si hay algo sin leer. Toque o deslizar a la izquierda cierra |
+| Cara | `ui bolsillo` (default) o `ui mesh` por serial |
 | Mover o girar la placa | La cara reacciona con inercia (giroscopio) |
 | Sacudir | Se marea |
 
@@ -44,6 +46,10 @@ El agente usa la herramienta `placa` (API `POST http://<ip-placa>/cmd` con el to
 ## Agentes de código
 
 Pedile por voz que abra Claude Code (o Grok Build, si tenés su CLI `grok` instalada) en una carpeta de `~/Projects` con una tarea. Deskpet confirma qué va a lanzar y, con tu sí, abre una Terminal nueva con el agente trabajando a la vista.
+
+## Sin la Mac
+
+El cerebro puede correr en un Worker de Cloudflare en vez de `bridge/bridge.py`. Pasos de `wrangler`, secretos y el comando `bridge https://…` de la placa: `worker/README.md`. `/poll` no habla: los avisos se leen deslizando a la derecha.
 
 ## Sin la placa
 

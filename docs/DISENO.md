@@ -45,18 +45,6 @@ En la placa este es el que menos trabaja. El reloj se redibuja una vez por minut
 
 Cuándo elegirlo: si lo que molesta es que "se mueve todo el tiempo y se ve mal". Es el reemplazo más directo de la malla.
 
-## Cuál implementaría primero
+## Decisión
 
-**Cristal**, como cara de reposo, con el parpadeo y la palabra de estado de **Bolsillo** si la querés más viva. Módulo queda mejor como la pantalla de estado (la que hoy es el panel deslizable), no como la cara de todos los días: en 240 px un panel de ocho tarjetas no entra, una grilla de tres datos sí.
-
-Para no dejar la placa sin la cara actual: un comando `ui cristal|bolsillo|modulo|mesh`, default `mesh`, hasta verlo en el ST7789 de verdad. Los PNG de acá son el contrato visual de ese modo. El simulador ya los genera con `python3 poc.py`.
-
-## Qué implica en el código de la placa
-
-Hoy la cara y LVGL comparten el framebuffer y el invalidado es total. El camino corto, sin reescribir los paneles:
-
-1. Seguir usando el canvas de 240×240 como framebuffer.
-2. Reemplazar `drawSilhouette` por `render_cristal` / `render_bolsillo` / `render_modulo` (el Python es la spec; el C son `fillRect` del mismo GFX, o writes directos al `uint16_t *fb`).
-3. Invalidar solo la franja que cambió (`lv_obj_invalidate_area`), no el canvas entero.
-4. Sacar hora y batería del label de Montserrat cuando la cara nueva ya los dibuja. Si no, LVGL los vuelve a mezclar encima.
-5. Dejar los paneles LVGL para configurar modelo, brillo y suspender. No hace falta que la cara de reposo sea un widget tree.
+Quedó **Bolsillo**, en `firmware/src/bolsillo.cpp`, default de la placa. `ui mesh` vuelve a la malla. El framebuffer se reescribe solo cuando cambia la hora, la pila, el parpadeo, el punto de avisos o la expresión, y LVGL invalida esa franja (`lv_obj_invalidate_area`), no los 240×240. Hora y batería de Montserrat se ocultan en este modo para no mezclarlas con el bitmap. Cristal y Módulo siguen en el simulador como alternativas, no en el firmware.

@@ -44,6 +44,16 @@ def test_designs_are_240_and_actually_different():
     assert frames["bolsillo"][0, 0].tolist() != frames["cristal"][0, 0].tolist()
 
 
+def test_unread_badge_is_a_few_orange_pixels():
+    from deskpet_sim.designs import render as render_design
+
+    plain = render_design("bolsillo", Scene(name="b", mode="idle", unread=0))
+    marked = render_design("bolsillo", Scene(name="b", mode="idle", unread=2))
+    diff = (plain != marked).any(axis=2)
+    assert int(diff.sum()) < 200
+    assert marked[12, 190].tolist() == [255, 106, 0]
+
+
 def test_listening_changes_pixels():
     for name in ("bolsillo", "modulo", "cristal"):
         a = render(name, Scene(name=name, mode="idle"))

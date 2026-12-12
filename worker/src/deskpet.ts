@@ -1,0 +1,366 @@
+import { DurableObject } from "cloudflare:workers";
+import { cardFromLegacySay, json, shapePoll, type Card } from "./contract";
+import { cronPlan, cursorCard, shouldFetchLatestMail, type CronState } from "./proactive";
+import { completeTurn, parseTurn, pcm16ToWav, pickProvider, type Turn } from "./voice";
+
+interface ChatMsg {
+  role: "user" | "assistant";
+  content: string;
+}
+
+function num(value: unknown, fallback = 0): number {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+export class DeskpetHub extends DurableObject<Env> {
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    ctx.blockConcurrencyWhile(async () => {
+      this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS cards (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL,
+        title TEXT NOT NULL,
+        count INTEGER NOT NULL DEFAULT 0,
+        created INTEGER NOT NULL
+      )`);
+      this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      )`);
+    });
+  }
+
+  async fetch(req: Request): Promise<Response> {
+    const url = new URL(req.url);
+    try {
+      if (req.method === "GET" && url.pathname === "/poll") return this.poll();
+      if (req.method === "POST" && url.pathname === "/say") return this.say(await req.json().catch(() => ({})));
+      if (req.method === "POST" && url.pathname === "/brain") return this.brain(await req.json().catch(() => ({})));
+      if (req.method === "POST" && url.pathname === "/listen") return this.listen(req);
+      if (req.method === "POST" && url.pathname === "/config") return this.config(await req.json().catch(() => ({})));
+      if (req.method === "GET" && url.pathname === "/usage") return this.usage();
+      if (req.method === "GET" && (url.pathname === "/" || url.pathname === "")) return this.status();
+      if (req.method === "POST" && url.pathname === "/cron") return this.cron();
+      if (req.method === "POST" && url.pathname === "/agent") return this.launchAgent(await req.json().catch(() => ({})));
+      return json(404, {});
+    } catch (err) {
+      console.error(JSON.stringify({ event: "deskpet_error", message: err instanceof Error ? err.message : "error" }));
+      return json(200, { reply: "Se me trabó el cerebro.", expression: "dizzy" });
+    }
+  }
+
+  private meta(key: string): string {
+    const row = this.ctx.storage.sql.exec("SELECT value FROM meta WHERE key = ?", key).toArray()[0] as
+      | { value: string }
+      | undefined;
+    return row?.value ?? "";
+  }
+
+  private setMeta(key: string, value: string) {
+    this.ctx.storage.sql.exec(
+      "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      key,
+      value,
+    );
+  }
+
+  private pushCard(card: Card) {
+    this.ctx.storage.sql.exec(
+      "INSERT INTO cards (kind, title, count, created) VALUES (?, ?, ?, ?)",
+      card.kind,
+      card.title.slice(0, 48),
+      card.count || 0,
+      Date.now(),
+    );
+  }
+
+  private poll(): Response {
+    const row = this.ctx.storage.sql.exec("SELECT id, kind, title, count FROM cards ORDER BY id ASC LIMIT 1").toArray()[0] as
+      | { id: number; kind: string; title: string; count: number }
+      | undefined;
+    if (!row) return json(200, shapePoll(null));
+    this.ctx.storage.sql.exec("DELETE FROM cards WHERE id = ?", row.id);
+    return json(200, shapePoll({ kind: row.kind, title: row.title, count: row.count }));
+  }
+
+  private say(body: unknown): Response {
+    const text = typeof body === "object" && body && "text" in body ? String((body as { text: unknown }).text) : "";
+    if (text.trim()) this.pushCard(cardFromLegacySay(text));
+    return json(200, { ok: true, speech: false });
+  }
+
+  private history(): ChatMsg[] {
+    const raw = this.meta("history");
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw) as ChatMsg[];
+      return Array.isArray(parsed) ? parsed.slice(-12) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private remember(user: string, reply: string) {
+    const next = [...this.history(), { role: "user" as const, content: user }, { role: "assistant" as const, content: reply }].slice(-12);
+    this.setMeta("history", JSON.stringify(next));
+  }
+
+  private async brain(body: unknown): Promise<Response> {
+    const text = typeof body === "object" && body && "text" in body ? String((body as { text: unknown }).text) : "";
+    const turn = await this.replyTo(text || "(sin texto)");
+    const audio = await this.maybeSpeak(turn);
+    return json(200, audio ? { ...turn, ...audio, speech: true } : { ...turn, speech: true });
+  }
+
+  private async listen(req: Request): Promise<Response> {
+    const provider = pickProvider(this.env);
+    if (!provider) return json(200, { reply: "Falta la clave de voz en el worker.", expression: "sad", speech: false });
+    const pcm = new Uint8Array(await req.arrayBuffer());
+    if (pcm.byteLength < 16000 / 3) return json(200, { reply: "No te escuché.", expression: "curious" });
+    const heard = await this.transcribe(provider, pcm);
+    if (!heard) return json(200, { reply: "¿Qué dijiste?", expression: "curious" });
+    const turn = await this.replyTo(heard);
+    const audio = await this.maybeSpeak(turn);
+    return json(200, { ...turn, heard, ...(audio || {}), speech: true });
+  }
+
+  private async replyTo(user: string): Promise<Turn> {
+    const provider = pickProvider(this.env);
+    if (provider) {
+      const turn = await completeTurn(fetch, provider, this.history(), user);
+      this.remember(user, turn.reply);
+      return turn;
+    }
+    const ai = (this.env as Env & { AI?: { run: (model: string, input: unknown) => Promise<unknown> } }).AI;
+    if (ai) {
+      const out = (await ai.run("@cf/meta/llama-3.1-8b-instruct", {
+        messages: [
+          { role: "system", content: "Respondé una sola oración corta en español." },
+          { role: "user", content: user },
+        ],
+      })) as { response?: string };
+      const turn = parseTurn(JSON.stringify({ reply: out.response || "", expression: "happy" }));
+      this.remember(user, turn.reply);
+      return turn;
+    }
+    return { reply: "No tengo cerebro configurado.", expression: "sad" };
+  }
+
+  private async transcribe(provider: ReturnType<typeof pickProvider> & object, pcm: Uint8Array): Promise<string> {
+    const wav = pcm16ToWav(pcm, 16000);
+    const form = new FormData();
+    form.set("file", new File([wav], "voz.wav", { type: "audio/wav" }));
+    form.set("language", "es");
+    form.set("model", provider.name === "openai" ? "gpt-4o-mini-transcribe" : "grok-voice-transcribe-2.0");
+    const path = provider.name === "openai" ? "/v1/audio/transcriptions" : "/v1/stt";
+    const res = await fetch(`${provider.base}${path}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${provider.key}` },
+      body: form,
+    });
+    if (!res.ok) throw new Error(`stt ${res.status}`);
+    const data = (await res.json()) as { text?: string };
+    return (data.text || "").trim();
+  }
+
+  private async maybeSpeak(turn: Turn): Promise<{ audio: string; audio_rate: number } | null> {
+    const provider = pickProvider(this.env);
+    if (!provider || !turn.reply) return null;
+    const body =
+      provider.name === "openai"
+        ? { model: "gpt-4o-mini-tts", voice: "cedar", input: turn.reply, response_format: "pcm" }
+        : { text: turn.reply, voice_id: "ara", language: "es-MX", output_format: { codec: "pcm", sample_rate: 24000 } };
+    const path = provider.name === "openai" ? "/v1/audio/speech" : "/v1/tts";
+    const res = await fetch(`${provider.base}${path}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${provider.key}`, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) return null;
+    const pcm = new Uint8Array(await res.arrayBuffer());
+    if (!pcm.byteLength || pcm.byteLength > 1_500_000) return null;
+    const id = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+    await this.env.AUDIO.put(`pcm:${id}`, pcm, { expirationTtl: 600 });
+    return { audio: `/audio/${id}`, audio_rate: 24000 };
+  }
+
+  private config(body: unknown): Response {
+    const model = typeof body === "object" && body && "modelo" in body ? String((body as { modelo: unknown }).modelo) : "";
+    if (model) this.setMeta("model", model.slice(0, 64));
+    return json(200, { modelo: this.meta("model") || pickProvider(this.env)?.model || "-" });
+  }
+
+  private usage(): Response {
+    return json(200, {
+      claude_code: { bloque_tokens: 0, hoy_tokens: 0, semana_tokens: 0 },
+      cerebro: { proveedor: pickProvider(this.env)?.name || "ninguno", modelo: this.meta("model") || pickProvider(this.env)?.model || "-" },
+      grok: { estado: this.env.XAI_API_KEY ? "clave presente" : "sin clave de xAI" },
+    });
+  }
+
+  private status(): Response {
+    const provider = pickProvider(this.env);
+    return json(200, {
+      ok: true,
+      modelo: this.meta("model") || provider?.model || "-",
+      modelos: provider ? [provider.model] : [],
+      voz: Boolean(provider),
+      vault: false,
+      composio: Boolean(this.env.COMPOSIO_API_KEY),
+      herramientas_composio: 0,
+      speech_on_poll: false,
+    });
+  }
+
+  private async launchAgent(body: unknown): Promise<Response> {
+    if (!this.env.CURSOR_API_KEY) return json(200, { reply: "Falta CURSOR_API_KEY.", expression: "sad" });
+    const prompt = typeof body === "object" && body && "prompt" in body ? String((body as { prompt: unknown }).prompt) : "";
+    const repo =
+      typeof body === "object" && body && "repo" in body
+        ? String((body as { repo: unknown }).repo)
+        : "https://github.com/jeremiasdavison/tamagotchi";
+    if (!prompt.trim()) return json(400, { reply: "Falta el prompt.", expression: "curious" });
+    const res = await fetch("https://api.cursor.com/v1/agents", {
+      method: "POST",
+      headers: {
+        authorization: `Basic ${btoa(`${this.env.CURSOR_API_KEY}:`)}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        prompt: { text: prompt },
+        repos: [{ url: repo, startingRef: "main" }],
+        autoCreatePR: true,
+        workOnCurrentBranch: false,
+      }),
+    });
+    if (!res.ok) return json(200, { reply: "No pude abrir el agente.", expression: "sad" });
+    const data = (await res.json()) as { agent?: { id?: string }; run?: { id?: string } };
+    if (data.agent?.id) this.setMeta("agentId", data.agent.id);
+    if (data.run?.id) this.setMeta("runId", data.run.id);
+    this.setMeta("notifiedRun", "");
+    this.pushCard({ kind: "cursor", title: "Agente en marcha", count: 0 });
+    return json(200, { ok: true, speech: false, agent: data.agent?.id || "", run: data.run?.id || "" });
+  }
+
+  private cronState(): CronState {
+    return {
+      lastGmail: num(this.meta("lastGmail")),
+      lastGranola: num(this.meta("lastGranola")),
+      lastUnread: this.meta("lastUnread") === "" ? null : num(this.meta("lastUnread")),
+      agentId: this.meta("agentId"),
+      runId: this.meta("runId"),
+      notifiedRun: this.meta("notifiedRun"),
+    };
+  }
+
+  private async cron(): Promise<Response> {
+    const hour = Number(new Date().toLocaleString("en-US", { hour: "numeric", hour12: false, timeZone: "America/Argentina/Buenos_Aires" }));
+    const plan = cronPlan(Math.floor(Date.now() / 1000), hour, this.cronState());
+    const done: string[] = [];
+    if (plan.gmail && this.env.COMPOSIO_API_KEY) {
+      const unread = await this.gmailUnread();
+      this.setMeta("lastGmail", String(Date.now() / 1000));
+      if (unread !== null && shouldFetchLatestMail(this.cronState().lastUnread, unread)) {
+        const title = unread ? await this.gmailLatest(unread) : "";
+        if (unread) this.pushCard({ kind: "mail", title: title || "mails sin leer", count: unread });
+        this.setMeta("lastUnread", String(unread));
+      }
+      done.push("gmail");
+    }
+    if (plan.granola && this.env.COMPOSIO_API_KEY) {
+      this.setMeta("lastGranola", String(Date.now() / 1000));
+      try {
+        const data = await this.composio("GRANOLA_MCP_LIST_MEETINGS", {});
+        const title = findString(data, ["title", "name"]);
+        if (title) this.pushCard({ kind: "granola", title: title.slice(0, 48), count: 0 });
+      } catch (err) {
+        console.error(JSON.stringify({ event: "granola", message: err instanceof Error ? err.message : "error" }));
+      }
+      done.push("granola");
+    }
+    if (plan.cursor && this.env.CURSOR_API_KEY) {
+      await this.pollCursor();
+      done.push("cursor");
+    }
+    console.log(JSON.stringify({ event: "cron", done, speech: false }));
+    return json(200, { ok: true, speech: false, done });
+  }
+
+  private async composio(tool: string, args: Record<string, unknown>): Promise<unknown> {
+    const base = this.env.COMPOSIO_BASE || "https://backend.composio.dev";
+    const res = await fetch(`${base}/api/v3/tools/execute/${tool}`, {
+      method: "POST",
+      headers: { "x-api-key": this.env.COMPOSIO_API_KEY, "content-type": "application/json" },
+      body: JSON.stringify({ user_id: this.env.COMPOSIO_USER_ID || "default", arguments: args }),
+    });
+    if (!res.ok) throw new Error(`composio ${tool} ${res.status}`);
+    return res.json();
+  }
+
+  private async gmailUnread(): Promise<number | null> {
+    try {
+      const data = await this.composio("GMAIL_GET_LABEL", { id: "UNREAD", user_id: "me" });
+      const found = findNumber(data, ["messagesUnread", "messagesTotal"]);
+      return found;
+    } catch (err) {
+      console.error(JSON.stringify({ event: "gmail_unread", message: err instanceof Error ? err.message : "error" }));
+      return null;
+    }
+  }
+
+  private async gmailLatest(count: number): Promise<string> {
+    try {
+      const data = await this.composio("GMAIL_FETCH_EMAILS", {
+        query: "is:unread",
+        user_id: "me",
+        verbose: false,
+        include_payload: false,
+        max_results: 1,
+      });
+      const subject = findString(data, ["subject"]) || "";
+      return subject ? subject.slice(0, 48) : `${count} sin leer`;
+    } catch {
+      return `${count} sin leer`;
+    }
+  }
+
+  private async pollCursor(): Promise<void> {
+    const state = this.cronState();
+    const res = await fetch(`https://api.cursor.com/v1/agents/${state.agentId}/runs/${state.runId}`, {
+      headers: { authorization: `Basic ${btoa(`${this.env.CURSOR_API_KEY}:`)}` },
+    });
+    if (!res.ok) return;
+    const run = (await res.json()) as { status?: string; result?: string; git?: { branches?: { prUrl?: string }[] } };
+    if (!run.status || !["FINISHED", "ERROR", "CANCELLED", "EXPIRED"].includes(run.status)) return;
+    const card = cursorCard(run).card;
+    this.pushCard({ kind: "cursor", title: card.title, count: 0 });
+    this.setMeta("notifiedRun", state.runId);
+  }
+}
+
+function findNumber(value: unknown, keys: string[]): number | null {
+  if (!value || typeof value !== "object") return null;
+  const rec = value as Record<string, unknown>;
+  for (const key of keys) {
+    if (typeof rec[key] === "number") return rec[key] as number;
+  }
+  for (const child of Object.values(rec)) {
+    const found = findNumber(child, keys);
+    if (found !== null) return found;
+  }
+  return null;
+}
+
+function findString(value: unknown, keys: string[]): string | null {
+  if (!value || typeof value !== "object") return null;
+  const rec = value as Record<string, unknown>;
+  for (const key of keys) {
+    if (typeof rec[key] === "string" && (rec[key] as string).trim()) return rec[key] as string;
+  }
+  for (const child of Object.values(rec)) {
+    const found = findString(child, keys);
+    if (found) return found;
+  }
+  return null;
+}

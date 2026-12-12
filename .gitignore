@@ -6,6 +6,9 @@ bridge/data/
 bridge/.venv/
 __pycache__/
 .pytest_cache/
+worker/node_modules/
+worker/.wrangler/
+worker/.dev.vars
 firmware/.pio/
 .DS_Store
 # muestras de audio generadas (contienen datos personales)

@@ -15,6 +15,9 @@
 #include <time.h>
 #include <math.h>
 #include "audio.h"
+#include "bolsillo.h"
+#include "ca_roots.h"
+#include <WiFiClientSecure.h>
 #include <NimBLEDevice.h>
 #include <stdarg.h>
 #include <driver/rtc_io.h>
@@ -40,7 +43,7 @@
 #define QMI_ADDR 0x6B
 #define SW 240
 #define SH 240
-#define FW_VERSION "5.4"
+#define FW_VERSION "5.5"
 
 Arduino_DataBus *bus = new Arduino_ESP32SPI(LCD_DC, LCD_CS, LCD_SCK, LCD_MOSI, GFX_NOT_DEFINED);
 Arduino_GFX *panel = new Arduino_ST7789(bus, LCD_RST, 0, true, SW, SH);
@@ -113,6 +116,16 @@ bool portalOn = false, apiOn = false;
 volatile bool wifiOk = false, bridgeOk = false, timeOk = false;
 volatile int netCount = 0;
 String cfgBridge, cfgToken, discHost; int discPort = 8787;
+WiFiClientSecure secureClient;
+bool bridgeHttps = false;
+String bridgeHost, bridgeOrigin;
+int bridgePort = 8787;
+enum UiMode { UI_MESH, UI_BOLSILLO };
+UiMode uiMode = UI_BOLSILLO;
+InfoView infoQ[6];
+int infoN = 0;
+volatile int infoUnread = 0;
+bool infoOpen = false;
 String brainModel = "-", brainInfo = "", modelOpts = "", modelWanted = "";
 volatile bool modelOptsNew = false, modelChange = false;
 portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
@@ -708,16 +721,66 @@ void startPortal() {
 void stopPortal() { if (!portalOn) return; WiFi.softAPdisconnect(true); WiFi.mode(WIFI_STA); portalOn = false; }
 
 // ---------------------------------------------------------------- cerebro
+bool configureBridgeUrl() {
+  bridgeHttps = cfgBridge.startsWith("https://");
+  int scheme = cfgBridge.indexOf("://");
+  String rest = cfgBridge.substring(scheme + 3);
+  int slash = rest.indexOf('/');
+  if (slash >= 0) rest = rest.substring(0, slash);
+  int colon = rest.indexOf(':');
+  bridgeHost = colon >= 0 ? rest.substring(0, colon) : rest;
+  bridgePort = colon >= 0 ? rest.substring(colon + 1).toInt() : (bridgeHttps ? 443 : 80);
+  if (!bridgePort) bridgePort = bridgeHttps ? 443 : 80;
+  bridgeOrigin = String(bridgeHttps ? "https://" : "http://") + bridgeHost;
+  if (!((bridgeHttps && bridgePort == 443) || (!bridgeHttps && bridgePort == 80))) bridgeOrigin += ":" + String(bridgePort);
+  return bridgeHost.length() > 0;
+}
 bool resolveBridge(String &host, int &port) {
+  if (cfgBridge.startsWith("https://") || cfgBridge.startsWith("http://")) {
+    if (!configureBridgeUrl()) return false;
+    host = bridgeHost; port = bridgePort;
+    return true;
+  }
+  bridgeHttps = false;
   if (cfgBridge.length()) {
     int c = cfgBridge.indexOf(':');
     host = c > 0 ? cfgBridge.substring(0, c) : cfgBridge; port = c > 0 ? cfgBridge.substring(c + 1).toInt() : 8787;
+    bridgeHost = host; bridgePort = port;
+    bridgeOrigin = "http://" + host + ":" + String(port);
+    return host.length() > 0;
+  }
+  if (discHost.length()) {
+    host = discHost; port = discPort;
+    bridgeHost = host; bridgePort = port; bridgeHttps = false;
+    bridgeOrigin = "http://" + host + ":" + String(port);
     return true;
   }
-  if (discHost.length()) { host = discHost; port = discPort; return true; }
   int n = MDNS.queryService("deskpet", "tcp");
-  if (n > 0) { discHost = MDNS.IP(0).toString(); discPort = MDNS.port(0); host = discHost; port = discPort; Serial.printf("Bridge: %s:%d\n", host.c_str(), port); return true; }
+  if (n > 0) {
+    discHost = MDNS.IP(0).toString(); discPort = MDNS.port(0);
+    host = discHost; port = discPort;
+    bridgeHost = host; bridgePort = port; bridgeHttps = false;
+    bridgeOrigin = "http://" + host + ":" + String(port);
+    Serial.printf("Bridge: %s:%d\n", host.c_str(), port);
+    return true;
+  }
   return false;
+}
+bool beginBridge(HTTPClient &http, const String &path, int timeoutMs) {
+  String host; int port;
+  if (!resolveBridge(host, port)) return false;
+  http.setTimeout(timeoutMs); http.setConnectTimeout(2500);
+  bool ok;
+  if (bridgeHttps) {
+    secureClient.setTimeout(timeoutMs / 1000 > 0 ? timeoutMs / 1000 : 1);
+    ok = http.begin(secureClient, bridgeOrigin + path);
+  } else ok = http.begin(bridgeOrigin + path);
+  if (!ok) return false;
+  if (cfgToken.length()) {
+    http.addHeader("X-Deskpet-Token", cfgToken);
+    http.addHeader("Authorization", String("Bearer ") + cfgToken);
+  }
+  return true;
 }
 String stateJson(const char *event, const String &text) {
   JsonDocument d;
@@ -727,13 +790,9 @@ String stateJson(const char *event, const String &text) {
   String s; serializeJson(d, s); return s;
 }
 bool bridgeCall(const char *method, const String &path, const uint8_t *body, size_t len, const char *ctype, const String &stateHdr, JsonDocument &out, int timeoutMs) {
-  String host; int port;
-  if (!resolveBridge(host, port)) { bridgeOk = false; return false; }
   HTTPClient http;
-  http.setTimeout(timeoutMs); http.setConnectTimeout(2500);
-  if (!http.begin("http://" + host + ":" + port + path)) return false;
+  if (!beginBridge(http, path, timeoutMs)) { bridgeOk = false; return false; }
   if (ctype) http.addHeader("Content-Type", ctype);
-  if (cfgToken.length()) http.addHeader("X-Deskpet-Token", cfgToken);
   if (stateHdr.length()) http.addHeader("X-Deskpet-State", stateHdr);
   int code = !strcmp(method, "POST") ? http.POST((uint8_t *)body, len) : http.GET();
   bool ok = false;
@@ -743,17 +802,38 @@ bool bridgeCall(const char *method, const String &path, const uint8_t *body, siz
   bridgeOk = (code == 200);
   return ok;
 }
+void pushInfo(const char *kind, const char *title, int count) {
+  if ((!title || !title[0]) && count <= 0) return;
+  InfoView it{};
+  snprintf(it.kind, sizeof it.kind, "%s", (kind && kind[0]) ? kind : "note");
+  snprintf(it.title, sizeof it.title, "%s", title ? title : "");
+  it.count = count;
+  portENTER_CRITICAL(&mux);
+  if (infoN < 6) infoQ[infoN++] = it;
+  else { memmove(&infoQ[0], &infoQ[1], sizeof(InfoView) * 5); infoQ[5] = it; }
+  if (infoUnread < 99) infoUnread++;
+  portEXIT_CRITICAL(&mux);
+}
 void playUrl(const String &path, int rate) {
-  String host; int port;
-  if (!audioReady() || !resolveBridge(host, port)) return;
+  if (!audioReady()) return;
   HTTPClient http;
-  http.setTimeout(15000);
-  if (!http.begin("http://" + host + ":" + port + path)) return;
-  if (cfgToken.length()) http.addHeader("X-Deskpet-Token", cfgToken);
+  if (!beginBridge(http, path, 15000)) return;
   if (http.GET() == 200) { speakingNow = true; audioSetRate(rate); audioPlayStream(http.getStreamPtr(), http.getSize()); audioSetRate(16000); speakingNow = false; }
   http.end();
 }
-void deliver(JsonDocument &d) {
+void deliver(JsonDocument &d, bool proactive = false) {
+  if (d["card"].is<JsonObject>()) {
+    const char *kind = d["card"]["kind"] | "note";
+    const char *title = d["card"]["title"] | "";
+    if (!title[0]) title = d["card"]["summary"] | "";
+    pushInfo(kind, title, d["card"]["count"] | 0);
+  } else if (proactive) {
+    const char *legacy = d["say"] | "";
+    if (!legacy[0]) legacy = d["reply"] | "";
+    if (legacy[0]) pushInfo("note", legacy, 0);
+  }
+  // Un /poll no habla, aunque traiga audio o expresión. Solo deja la tarjeta.
+  if (proactive) return;
   String reply = d["reply"] | (d["say"] | "");
   String ex = d["expression"] | "";
   String audioPath = d["audio"] | "";
@@ -838,15 +918,9 @@ void netTask(void *) {
       lastPoll = millis();
     } else if (usageWanted) {
       usageWanted = false;
-      String host; int port;
-      if (resolveBridge(host, port)) {
-        HTTPClient http; http.setTimeout(20000);
-        if (http.begin("http://" + host + ":" + port + "/usage")) {
-          if (cfgToken.length()) http.addHeader("X-Deskpet-Token", cfgToken);
-          if (http.GET() == 200) { usageJson = http.getString(); usageNew = true; }
-          http.end();
-        }
-      }
+      HTTPClient http;
+      if (beginBridge(http, "/usage", 20000) && http.GET() == 200) { usageJson = http.getString(); usageNew = true; }
+      http.end();
     } else if (modelChange) {
       modelChange = false;
       JsonDocument q; q["modelo"] = modelWanted; String body; serializeJson(q, body);
@@ -867,7 +941,7 @@ void netTask(void *) {
     } else if (millis() - lastPoll > 15000 && !listenHeld) {
       lastPoll = millis();
       JsonDocument d;
-      if (bridgeCall("GET", "/poll", nullptr, 0, nullptr, "", d, 30000)) deliver(d);
+      if (bridgeCall("GET", "/poll", nullptr, 0, nullptr, "", d, 30000)) deliver(d, true);
     }
     vTaskDelay(pdMS_TO_TICKS(30));
   }
@@ -882,6 +956,26 @@ void askBrain(const char *event, const String &text) {
 
 // ---------------------------------------------------------------- interacciones
 void wake() { if (pet.asleep) { pet.asleep = false; react(E_SURPRISED, 1200); applyBrightness(); } wakeUntil = millis() + 90000; lastInteraction = millis(); }
+void setInfo(bool open) {
+  if (open == infoOpen) return;
+  infoOpen = open;
+  if (open) { portENTER_CRITICAL(&mux); infoUnread = 0; portEXIT_CRITICAL(&mux); }
+  bolsilloReset();
+  lastInteraction = millis();
+}
+void applyUiChrome() {
+  if (!lblTime) return;
+  if (uiMode == UI_BOLSILLO) {
+    lv_obj_add_flag(lblTime, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(lblBatt, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_style_bg_color(lv_scr_act(), lv_color_hex(0xF4F1E8), 0);
+  } else {
+    lv_obj_clear_flag(lblTime, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(lblBatt, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_style_bg_color(lv_scr_act(), lv_color_hex(0x0b1324), 0);
+  }
+  bolsilloReset();
+}
 void pat() {
   if (pet.asleep) { wake(); return; }
   lastInteraction = millis();
@@ -908,7 +1002,7 @@ void handleTouch() {
   if (down) {
     if (!tDown) { tDown = true; tx0 = x; ty0 = y; tStart = now; longFired = false; tSamples = 0; }
     tx = x; ty = y; tSamples++;
-    if (panelOpen || usageOpen) return;
+    if (panelOpen || usageOpen || infoOpen) return;
     touchLooking = true; touchLX = (x - 120) / 100.0f; touchLY = (y - 110) / 100.0f;
     if (!longFired && now - tStart > 450 && abs(tx - tx0) < 18 && abs(ty - ty0) < 18) {
       longFired = true;
@@ -927,9 +1021,15 @@ void handleTouch() {
       if (tSamples >= 3 && dy > 60 && ty0 < 120 && abs(dy) > 2 * abs(tx - tx0)) setUsage(false);  // deslizar hacia abajo: cerrar
       return;
     }
+    if (infoOpen) {
+      if (dx < -60 && abs(dx) > 2 * abs(dy)) setInfo(false);
+      else if (abs(dx) <= 40 && abs(dy) <= 40) setInfo(false);
+      return;
+    }
     if (longFired) { stopListen(); return; }
     if (ty0 < 90 && dy > 60 && abs(dy) > 2 * abs(dx) && dur < 900) { setPanel(true); return; }  // deslizar desde arriba: panel
     if (ty0 > 150 && dy < -60 && abs(dy) > 2 * abs(dx) && dur < 900) { setUsage(true); return; }  // deslizar desde abajo: uso de IA
+    if (dx > 60 && abs(dx) > 2 * abs(dy) && dur < 900) { setInfo(true); return; }  // deslizar a la derecha: avisos
     if (abs(dx) > 40 || abs(dy) > 40) return;  // otros deslizamientos: nada
     if (dy < -60) { wake(); return; }
     pat();
@@ -1072,7 +1172,28 @@ void renderFrame() {
   lookX = lerpf(lookX, lookTX, lk); lookY = lerpf(lookY, lookTY, lk);
   bounceV += (0 - bounce) * 0.18f; bounceV *= 0.8f; bounce += bounceV;
   uint32_t t0 = micros();
-  if (!panelOpen && !usageOpen) { drawSilhouette(e, now); drawOverlays(now); lv_obj_invalidate(faceCanvas); }
+  if (!panelOpen && !usageOpen && uiMode == UI_BOLSILLO) {
+    InfoView snap[6];
+    int n = 0, unread = 0;
+    portENTER_CRITICAL(&mux);
+    n = infoN; unread = infoUnread;
+    for (int i = 0; i < n && i < 6; i++) snap[i] = infoQ[i];
+    portEXIT_CRITICAL(&mux);
+    struct tm tmv; int hh = 0, mm = 0;
+    if (timeOk && getLocalTime(&tmv, 0)) { hh = tmv.tm_hour; mm = tmv.tm_min; }
+    BolsilloIn in{};
+    in.hour = hh; in.minute = mm; in.battery = batteryPct < 0 ? 0 : batteryPct;
+    in.bridge = bridgeOk; in.listening = listening; in.thinking = (e == E_THINKING);
+    in.blink = !listening && e != E_THINKING && ((now / 180) % 24) == 0;
+    in.info = infoOpen; in.unread = unread > 0; in.cards = snap; in.cardN = n;
+    Dirty dirty = bolsilloPaint(fb, in);
+    if (dirty.full) lv_obj_invalidate(faceCanvas);
+    else if (dirty.any) {
+      lv_area_t a;
+      a.x1 = dirty.x; a.y1 = dirty.y; a.x2 = dirty.x + dirty.w - 1; a.y2 = dirty.y + dirty.h - 1;
+      lv_obj_invalidate_area(faceCanvas, &a);
+    }
+  } else if (!panelOpen && !usageOpen) { drawSilhouette(e, now); drawOverlays(now); lv_obj_invalidate(faceCanvas); }
   updateUsage();
   tRender = micros() - t0; frames++;
   bool showSub = now < subUntil && !listening && !speakingNow;
@@ -1099,7 +1220,7 @@ String fmt(const char *f, ...) {
 
 const char *HELP =
   "status | info | wifi | scan | wifilist | ble on|off | blescan [seg] | sensores | imu | bateria | temp | memoria |"
-  " vol <0-100> | volup | voldown | brillo <0-100> | mic on|off | expr <idle|happy|curious|thinking|sleepy|sleep|sad|angry|surprised|love|dizzy> |"
+  " vol <0-100> | volup | voldown | brillo <0-100> | mic on|off | ui mesh|bolsillo | info abrir|cerrar | expr <idle|happy|curious|thinking|sleepy|sleep|sad|angry|surprised|love|dizzy> |"
   " say <texto> | panel abrir|cerrar | beep [hz] [ms] | uso abrir|cerrar | modelo [nombre] | dormir | despertar | suspender | fps | reiniciar";
 
 // remote=true: viene del agente de IA (no puede tocar redes guardadas, token ni puerto del bridge)
@@ -1180,6 +1301,14 @@ String runCmd(String l, bool remote) {
   if (w == "expr") { react(exprFromName(arg), 6000); return "OK expresion " + arg; }
   if (w == "say") { say(arg); return "OK"; }
   if (w == "ask") { wake(); askBrain("talk", arg); return "OK"; }
+  if (w == "ui") {
+    if (arg == "mesh" || arg == "bolsillo") { uiMode = arg == "mesh" ? UI_MESH : UI_BOLSILLO; prefs.putString("ui", arg); applyUiChrome(); return String("OK ui ") + arg; }
+    return uiMode == UI_MESH ? String("ui mesh") : String("ui bolsillo");
+  }
+  if (w == "info") {
+    if (arg == "abrir" || arg == "cerrar") { setInfo(arg == "abrir"); return infoOpen ? "info abierta" : "info cerrada"; }
+    return fmt("avisos %d sin leer %d", infoN, (int)infoUnread);
+  }
   if (w == "panel" || w == "panel1" || w == "panel0") { setPanel(w == "panel1" || arg == "abrir"); return panelOpen ? "panel abierto" : "panel cerrado"; }
   if (w == "beep") { int hz = arg.length() ? arg.toInt() : 880; int ms = arg.indexOf(' ') > 0 ? arg.substring(arg.indexOf(' ') + 1).toInt() : 150; audioBeep(constrain(hz, 100, 4000), constrain(ms, 20, 2000)); return "OK"; }
   if (w == "dormir" || w == "sleep") { pet.asleep = true; applyBrightness(); return "durmiendo"; }
@@ -1261,6 +1390,13 @@ void setup() {
   indevDrv.type = LV_INDEV_TYPE_POINTER; indevDrv.read_cb = touchCb;
   lv_indev_drv_register(&indevDrv);
   buildUI();
+  {
+    String uiPref = prefs.getString("ui", "bolsillo");
+    uiMode = uiPref == "mesh" ? UI_MESH : UI_BOLSILLO;
+  }
+  applyUiChrome();
+  secureClient.setCACert(DESKPET_CA_ROOTS);
+  secureClient.setHandshakeTimeout(8);
   applyBrightness();
 
   Wire.begin(I2C_SDA, I2C_SCL, 400000);
