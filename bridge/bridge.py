@@ -443,7 +443,7 @@ def placa(comando: str) -> str:
     Comandos: status | wifi | scan (redes WiFi cercanas) | wifilist | ble on|off (Bluetooth) | blescan [segundos] (dispositivos Bluetooth cercanos) |
     sensores | imu | bateria | temp | memoria | vol <0-100> | volup | voldown | brillo <0-100> | mic on|off |
     expr <idle|happy|curious|thinking|sleepy|sleep|sad|angry|surprised|love|dizzy> | panel abrir|cerrar | beep [hz] [ms] |
-    dormir | despertar | suspender | fps | reiniciar.
+    dormir | despertar | suspender | fps | reiniciar. (Para actualizar el firmware usá `actualizar_firmware`, no este comando.)
 
     Args:
         comando: El comando a ejecutar, por ejemplo "scan" o "brillo 60".
@@ -458,6 +458,37 @@ def placa(comando: str) -> str:
         return f"No pude hablar con la placa: {e}"
 
 
+def _placa_cmd(comando: str) -> str:
+    if not DEVICE["ip"]:
+        return "Todavía no sé la IP de la placa (espera a que se conecte al bridge)."
+    req = urllib.request.Request(f"http://{DEVICE['ip']}/cmd", data=comando.encode(), method="POST",
+                                 headers={"X-Deskpet-Token": TOKEN, "Content-Type": "text/plain"})
+    try:
+        return urllib.request.urlopen(req, timeout=25).read().decode(errors="replace")[:6000]
+    except Exception as e:
+        return f"No pude hablar con la placa: {e}"
+
+
+@beta_tool
+def actualizar_firmware(accion: str, codigo: str = "") -> str:
+    """Actualiza el firmware de la placa por WiFi (OTA) con vuelta atrás automática.
+    REGLA: nunca instales sin confirmación. Primero `buscar`: te devuelve la versión y los cambios. Decíselos a Jeremías
+    en voz alta y esperá su "sí" en el próximo mensaje. Solo entonces llamá `instalar` con el código que te dio `buscar`.
+    Si dice que no o duda, no instales. La versión nueva arranca a prueba 90 s; si falla, la placa vuelve sola a la anterior.
+
+    Args:
+        accion: buscar, instalar, estado o revertir.
+        codigo: solo para instalar: el código de 8 caracteres que devolvió buscar.
+    """
+    if accion == "buscar":
+        return _placa_cmd("actualizar buscar")
+    if accion == "instalar":
+        return _placa_cmd(f"actualizar instalar {codigo}".strip())
+    if accion in ("estado", "revertir"):
+        return _placa_cmd(f"actualizar {accion}")
+    return "Acción no válida (buscar, instalar, estado o revertir)."
+
+
 @beta_tool
 def cara(expresion: str) -> str:
     """Expresión de la cara de Deskpet para esta respuesta.
@@ -469,7 +500,7 @@ def cara(expresion: str) -> str:
     return "ok"
 
 
-TOOLS = [placa, uso_ia, listar_proyectos, lanzar_agente_codigo, buscar_en_vault, leer_nota, listar_vault, hora_y_fecha, clima, recordatorio, ver_recordatorios, anotar,
+TOOLS = [placa, actualizar_firmware, uso_ia, listar_proyectos, lanzar_agente_codigo, buscar_en_vault, leer_nota, listar_vault, hora_y_fecha, clima, recordatorio, ver_recordatorios, anotar,
          notificacion_mac, abrir, musica, volumen, estado_mac, cara,
          {"type": "web_search_20260318", "name": "web_search", "max_uses": 2}]
 
@@ -480,6 +511,7 @@ Tu respuesta se dice EN VOZ ALTA. {cfg["tono"]} Máximo 2 oraciones cortas (meno
 Antes de responder llamá a `cara` con la expresión que acompaña lo que decís.
 Tenés acceso a la base de conocimiento personal de Jeremías (su vault de Obsidian en GitHub). Cuando pregunte por sus proyectos, clientes, reuniones, decisiones, metas, aprendizajes o cualquier cosa suya, primero usá `buscar_en_vault`, después `leer_nota` con la nota más relevante (siempre leela, no respondas solo con el nombre de la nota), y respondé con el dato concreto que encontraste (resumido para decir en voz alta).
 Tenés control total de tu propio cuerpo, la placa ESP32-S3, con la herramienta `placa` (WiFi, Bluetooth, sensores, batería, brillo, volumen, micrófono, panel, sonidos, reinicio). Usala cuando te pidan algo de la placa o necesites datos de ella.
+Podés actualizar tu propio firmware con `actualizar_firmware`. Primero `buscar`, contale a Jeremías en voz alta la versión y los cambios, y esperá su sí en el próximo mensaje: sin ese sí no instalás nada, aunque él haya pedido "buscar actualizaciones". La placa vuelve sola a la versión anterior si la nueva falla.
 Podés lanzar agentes de código (Claude Code o Grok Build) en una terminal nueva de la Mac con `lanzar_agente_codigo`; usá `listar_proyectos` para elegir la carpeta. Antes de lanzarlo, decile en voz alta qué agente, en qué carpeta y con qué tarea, y esperá su confirmación en el próximo mensaje.
 Si pregunta por su uso o límites de IA, usá `uso_ia`.
 Para hora, clima, recordatorios, música, volumen, abrir apps, avisos en la Mac o info de internet, usá la herramienta que corresponda.
