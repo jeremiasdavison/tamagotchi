@@ -17,6 +17,7 @@
 #include "audio.h"
 #include "bolsillo.h"
 #include "ca_roots.h"
+#include "hid.h"
 #include <WiFiClientSecure.h>
 #include <NimBLEDevice.h>
 #include <stdarg.h>
@@ -103,6 +104,7 @@ uint32_t nextSaccade = 0;
 bool touchLooking = false; float touchLX = 0, touchLY = 0;
 int volume = 75, brightness = 85;
 bool micEnabled = true, bleOn = false;
+bool mouseMode = false;  // modo "Mouse y presentador" (HID por BLE)
 uint32_t tRender = 0, tLvgl = 0, frames = 0, fpsShown = 0;
 uint32_t volShownUntil = 0;
 String subText; uint32_t subUntil = 0;
@@ -389,13 +391,19 @@ void flushCb(lv_disp_drv_t *d, const lv_area_t *a, lv_color_t *c) {
   lv_disp_flush_ready(d);
 }
 void touchCb(lv_indev_drv_t *, lv_indev_data_t *data) {
-  data->state = (tpDown && (panelOpen || usageOpen || infoOpen)) ? LV_INDEV_STATE_PR : LV_INDEV_STATE_REL;
+  data->state = (tpDown && !mouseMode && (panelOpen || usageOpen || infoOpen)) ? LV_INDEV_STATE_PR : LV_INDEV_STATE_REL;
   data->point.x = tpX; data->point.y = tpY;
 }
 
 extern volatile bool suspendWanted;
 void onModel(lv_event_t *e);
 void bleStop();
+void mouseSet(bool on);
+void mouseTouch(bool down, int x, int y, uint32_t now);
+void mouseImu(float dt);
+void mouseUi();
+extern float mouseSens, mbx, mby; extern bool mouseInvX, mouseInvY;
+lv_obj_t *mPnl, *mDot, *mState, *mHint;
 lv_obj_t *label(lv_obj_t *parent, const lv_font_t *f, uint32_t col, const char *txt) {
   lv_obj_t *l = lv_label_create(parent);
   lv_obj_set_style_text_font(l, f, 0); lv_obj_set_style_text_color(l, LVC(col), 0);
@@ -509,6 +517,12 @@ void buildUI() {
   }, LV_EVENT_READY, nullptr);
   sVol = slider(pnl, "Volumen", volume, onVol);
   sBri = slider(pnl, "Brillo", brightness, onBri);
+  lv_obj_t *bm = lv_btn_create(pnl);
+  lv_obj_set_size(bm, 220, 40); lv_obj_set_style_radius(bm, 10, 0);
+  lv_obj_set_style_bg_color(bm, LVC(0x141414), 0); lv_obj_set_style_border_color(bm, LVC(0xF5C418), 0); lv_obj_set_style_border_width(bm, 1, 0);
+  lv_obj_set_style_shadow_width(bm, 0, 0);
+  lv_obj_t *bml = label(bm, &lv_font_montserrat_14, 0xF5C418, LV_SYMBOL_BLUETOOTH "  Mouse y presentador"); lv_obj_center(bml);
+  lv_obj_add_event_cb(bm, [](lv_event_t *) { mouseSet(true); }, LV_EVENT_CLICKED, nullptr);
   lv_obj_t *bs = lv_btn_create(pnl);
   lv_obj_set_size(bs, 220, 40); lv_obj_set_style_radius(bs, 10, 0);
   lv_obj_set_style_bg_color(bs, LVC(0x141414), 0); lv_obj_set_style_border_color(bs, LVC(0x2a2a2a), 0); lv_obj_set_style_border_width(bs, 1, 0);
@@ -575,6 +589,30 @@ void buildUI() {
   lv_obj_t *nt = label(uPnl, &lv_font_montserrat_12, 0x444444, "Los limites de los planes claude.ai y SuperGrok no se publican por API.");
   lv_obj_set_width(nt, 220); lv_label_set_long_mode(nt, LV_LABEL_LONG_WRAP);
   lv_obj_add_flag(uPnl, LV_OBJ_FLAG_HIDDEN);
+
+  // ---------- vista del modo "Mouse y presentador" (encima de todo; los toques los maneja handleTouch)
+  mPnl = lv_obj_create(scr);
+  lv_obj_set_size(mPnl, SW, SH); lv_obj_set_pos(mPnl, 0, 0);
+  lv_obj_set_style_bg_color(mPnl, LVC(0x080808), 0); lv_obj_set_style_bg_opa(mPnl, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_width(mPnl, 0, 0); lv_obj_set_style_radius(mPnl, 0, 0);
+  lv_obj_clear_flag(mPnl, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_t *mt = label(mPnl, &lv_font_montserrat_20, 0xe6e6e6, "Mouse y presentador"); lv_obj_align(mt, LV_ALIGN_TOP_MID, 0, 18);
+  mDot = lv_obj_create(mPnl); lv_obj_set_size(mDot, 14, 14); lv_obj_set_style_radius(mDot, 7, 0); lv_obj_set_style_border_width(mDot, 0, 0);
+  lv_obj_align(mDot, LV_ALIGN_TOP_MID, 0, 62);
+  mState = label(mPnl, &lv_font_montserrat_14, 0xdddddd, ""); lv_obj_align(mState, LV_ALIGN_TOP_MID, 0, 86);
+  mHint = label(mPnl, &lv_font_montserrat_12, 0x666666, "");
+  lv_obj_set_width(mHint, 210); lv_label_set_long_mode(mHint, LV_LABEL_LONG_WRAP);
+  lv_obj_set_style_text_align(mHint, LV_TEXT_ALIGN_CENTER, 0); lv_obj_align(mHint, LV_ALIGN_TOP_MID, 0, 116);
+  const char *bn[2] = {"B  negro", LV_SYMBOL_CLOSE "  Salir"};
+  for (int i = 0; i < 2; i++) {  // botones dibujados; handleTouch decide por zona (y > 190)
+    lv_obj_t *b = lv_obj_create(mPnl);
+    lv_obj_set_size(b, 104, 40); lv_obj_set_pos(b, 8 + i * 112, 192);
+    lv_obj_set_style_radius(b, 10, 0); lv_obj_set_style_bg_color(b, LVC(0x141414), 0);
+    lv_obj_set_style_border_color(b, LVC(i ? 0x2a2a2a : 0xF5C418), 0); lv_obj_set_style_border_width(b, 1, 0);
+    lv_obj_clear_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *l = label(b, &lv_font_montserrat_14, i ? 0xdddddd : 0xF5C418, bn[i]); lv_obj_center(l);
+  }
+  lv_obj_add_flag(mPnl, LV_OBJ_FLAG_HIDDEN);
 }
 
 String human(long n) {
@@ -1061,13 +1099,107 @@ void changeVolume(int delta) {
   showVolume();
 }
 
-bool tDown = false; int tx0, ty0, tx, ty, tSamples = 0; uint32_t tStart = 0; bool longFired = false;
+bool tDown = false;
+// ---------------------------------------------------------------- modo "Mouse y presentador" (HID por BLE)
+// El giroscopio mueve el cursor; tocar = clic izquierdo; mantener = arrastrar; deslizar izq/der = flechas; B = negro.
+float mouseSens = 1.0f; bool mouseInvX = false, mouseInvY = false;
+float mbx = 0, mby = 0;                       // sesgo del giroscopio (dps)
+uint32_t mCalUntil = 0; float mCalX = 0, mCalY = 0; int mCalN = 0;
+float mfx = 0, mfy = 0, mrx = 0, mry = 0;     // velocidad suavizada y resto fraccionario
+uint8_t mBtn = 0;
+void mouseSet(bool on) {
+  if (on == mouseMode) return;
+  Serial.printf("modo mouse %s | RAM libre antes %u KB\n", on ? "on" : "off", ESP.getFreeHeap() / 1024);
+  if (on) {
+    if (!imuOk) { Serial.println("modo mouse: sin IMU"); return; }
+    if (panelOpen) setPanel(false);
+    if (usageOpen) setUsage(false);
+    if (infoOpen) setInfo(false);
+    stopListen();
+    if (bleOn) bleStop();  // NimBLE se reinicia con el perfil HID
+    hidStart();
+    mouseMode = true; bleOn = true;
+    mCalUntil = millis() + 900; mCalX = mCalY = 0; mCalN = 0; mfx = mfy = mrx = mry = 0; mBtn = 0; tDown = false;
+    lv_obj_clear_flag(mPnl, LV_OBJ_FLAG_HIDDEN);
+  } else {
+    hidMouse(0, 0, 0);
+    hidStop();
+    mouseMode = false; bleOn = false; mBtn = 0;
+    lv_obj_add_flag(mPnl, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_invalidate(faceCanvas);
+  }
+  lastInteraction = millis();
+  Serial.printf("modo mouse %s | RAM libre despues %u KB\n", on ? "on" : "off", ESP.getFreeHeap() / 1024);
+}
+// vista: estado de la conexión BLE
+void mouseUi() {
+  static int8_t lastSt = -2; static uint32_t t = 0;
+  uint32_t now = millis();
+  if (now - t < 200) return; t = now;
+  int8_t st = now < mCalUntil ? -1 : (hidConnected() ? 1 : 0);
+  if (st == lastSt) return; lastSt = st;
+  lv_obj_set_style_bg_color(mDot, LVC(st == 1 ? 0xF5C418 : (st == 0 ? 0x444444 : 0xdddddd)), 0);
+  lv_label_set_text(mState, st == 1 ? "Conectado" : (st == 0 ? "Esperando emparejar..." : "Calibrando..."));
+  lv_label_set_text(mHint, st == 1 ? "Mové la placa para mover el cursor\ntocar = clic  -  mantener = arrastrar\ndeslizar < > = diapositivas"
+                                   : (st == 0 ? "Buscá \"Deskpet\" en el Bluetooth de tu Mac o PC" : "Dejala quieta sobre la mesa"));
+}
+// giroscopio -> cursor (se llama a ~100 Hz desde handleImu)
+void mouseImu(float dt) {
+  uint32_t now = millis();
+  if (now < mCalUntil) {  // calibración del sesgo al entrar
+    mCalX += gx; mCalY += gy; mCalN++;
+    if (now + 12 >= mCalUntil && mCalN > 5) { mbx = mCalX / mCalN; mby = mCalY / mCalN; }
+    return;
+  }
+  float rx = gx - mbx, ry = gy - mby;
+  if (fabsf(rx) < 1.5f && fabsf(ry) < 1.5f) { mbx += rx * 0.01f; mby += ry * 0.01f; }  // sigue el sesgo mientras está quieta
+  auto dz = [](float w) { return fabsf(w) < 2.5f ? 0.0f : (w > 0 ? w - 2.5f : w + 2.5f); };  // zona muerta
+  float vx = dz(ry) * (mouseInvX ? -1 : 1), vy = dz(rx) * (mouseInvY ? -1 : 1);
+  mfx = lerpf(mfx, vx, 0.4f); mfy = lerpf(mfy, vy, 0.4f);  // suavizado
+  float gain = 0.55f * mouseSens * (1.0f + fminf(sqrtf(mfx * mfx + mfy * mfy), 200.0f) / 150.0f);  // algo de aceleración
+  mrx += mfx * gain * dt * 10.0f; mry += mfy * gain * dt * 10.0f;
+  int ix = (int)mrx, iy = (int)mry; mrx -= ix; mry -= iy;
+  static uint32_t lastTx = 0; static uint8_t lastBtn = 0; static int px = 0, py = 0;
+  px += ix; py += iy;
+  if ((px || py || mBtn != lastBtn) && now - lastTx >= 14) {
+    int sx = constrain(px, -127, 127), sy = constrain(py, -127, 127);
+    hidMouse(mBtn, sx, sy); px -= sx; py -= sy; lastTx = now; lastBtn = mBtn;
+    if (sx || sy) lastInteraction = now;
+  }
+}
+// toque: clic / arrastre / diapositivas / botones inferiores
+void mouseTouch(bool down, int x, int y, uint32_t now) {
+  static int x0, y0, lx, ly; static uint32_t t0; static int n; static bool drag, zone;
+  if (down) {
+    lastInteraction = now;
+    if (!tDown) { tDown = true; x0 = x; y0 = y; t0 = now; n = 0; drag = false; zone = y > 190; }
+    lx = x; ly = y; n++;
+    if (!zone && !drag && now - t0 > 380 && abs(lx - x0) < 20 && abs(ly - y0) < 20) { drag = true; mBtn = 1; audioBeep(1200, 25, 0.08f); }  // mantener: botón apretado
+    return;
+  }
+  if (!tDown) return;
+  tDown = false;
+  int dx = lx - x0, dy = ly - y0; uint32_t dur = now - t0;
+  if (drag) { mBtn = 0; return; }                // soltar el arrastre
+  if (n < 3 || dur < 60) return;                 // toque fantasma
+  if (zone) {                                    // botones: B negro / Salir
+    if (abs(dx) < 30 && abs(dy) < 30) { if (x0 < 120) hidTapKey(HID_KEY_B); else mouseSet(false); }
+    return;
+  }
+  if (abs(dx) > 50 && abs(dx) > 2 * abs(dy) && dur < 900) { hidTapKey(dx > 0 ? HID_KEY_RIGHT : HID_KEY_LEFT); return; }  // diapositivas
+  if (abs(dx) < 25 && abs(dy) < 25) {            // clic: apretar y soltar en dos reportes
+    mBtn = 1; hidMouse(1, 0, 0); delay(30); mBtn = 0; hidMouse(0, 0, 0);
+  }
+}
+
+int tx0, ty0, tx, ty, tSamples = 0; uint32_t tStart = 0; bool longFired = false;
 void handleTouch() {
   int x, y;
   bool down = touchOk && tpRead(x, y);
   uint32_t now = millis();
   if (now < 4000) down = false;  // el táctil manda lecturas basura al arrancar
   tpDown = down; if (down) { tpX = x; tpY = y; }
+  if (mouseMode) { mouseTouch(down, x, y, now); return; }
   if (down) {
     if (!tDown) { tDown = true; tx0 = x; ty0 = y; tStart = now; longFired = false; tSamples = 0; }
     tx = x; ty = y; tSamples++;
@@ -1157,6 +1289,7 @@ void handleImu() {
   float dt = min(0.05f, (millis() - last) / 1000.0f);
   last = millis();
   imuRead();
+  if (mouseMode) { mouseImu(dt); return; }  // en modo mouse la física de la mascota queda quieta
   // giroscopio: se le resta el sesgo, que se recalibra solo mientras la placa está quieta
   static float bgx = 0, bgy = 0, bgz = 0; static bool biasInit = false;
   if (!biasInit) { bgx = gx; bgy = gy; bgz = gz; biasInit = true; }
@@ -1229,6 +1362,7 @@ void consumeBrain() {
 
 // ---------------------------------------------------------------- render
 void renderFrame() {
+  if (mouseMode) return;  // la vista del mouse es estática: no gastar CPU en la silueta
   uint32_t now = millis();
   Expr e = (now < tempUntil) ? tempExpr : baseExpr;
   if (thinkingNow && !speakingNow) e = E_THINKING;
@@ -1289,7 +1423,7 @@ String fmt(const char *f, ...) {
 }
 
 const char *HELP =
-  "status | info | wifi | scan | wifilist | ble on|off | blescan [seg] | sensores | imu | bateria | temp | memoria |"
+  "modo mouse|normal | mouse [sens <n>|invx|invy] | status | info | wifi | scan | wifilist | ble on|off | blescan [seg] | sensores | imu | bateria | temp | memoria |"
   " vol <0-100> | volup | voldown | brillo <0-100> | mic on|off | ui mesh|bolsillo | info abrir|cerrar | expr <idle|happy|curious|thinking|sleepy|sleep|sad|angry|surprised|love|dizzy> |"
   " say <texto> | panel abrir|cerrar | beep [hz] [ms] | uso abrir|cerrar | modelo [nombre] | dormir | despertar | suspender | fps | reiniciar";
 
@@ -1314,9 +1448,9 @@ String runCmd(String l, bool remote) {
   if (w == "status" || (w == "info" && !arg.length())) {
     struct tm t; char hora[24] = "-";
     if (timeOk && getLocalTime(&t, 0)) strftime(hora, sizeof hora, "%d/%m %H:%M", &t);
-    return fmt("Deskpet fw %s | hora %s | wifi %s (%s, %d dBm, IP %s) | cerebro %s (%s) | bluetooth %s | mic %s | vol %d | brillo %d | bateria %d%%%s | temp %.1fC | panel %s | reposo %s",
+    return fmt("Deskpet fw %s | hora %s | wifi %s (%s, %d dBm, IP %s) | cerebro %s (%s) | bluetooth %s | modo %s | mic %s | vol %d | brillo %d | bateria %d%%%s | temp %.1fC | panel %s | reposo %s",
       FW_VERSION, hora, wifiOk ? "conectado" : "desconectado", WiFi.SSID().c_str(), WiFi.RSSI(), WiFi.localIP().toString().c_str(),
-      bridgeOk ? "conectado" : "sin conexion", brainModel.c_str(), bleOn ? "activo" : "apagado", micEnabled ? "on" : "off", volume, brightness,
+      bridgeOk ? "conectado" : "sin conexion", brainModel.c_str(), bleOn ? "activo" : "apagado", mouseMode ? "mouse" : "normal", micEnabled ? "on" : "off", volume, brightness,
       batteryPct, charging ? " cargando" : "", temperatureRead(), panelOpen ? "abierto" : "cerrado", pet.asleep ? "si" : "no");
   }
   if (w == "wifi") return fmt("SSID %s | RSSI %d dBm | canal %d | IP %s | gateway %s | MAC %s | redes guardadas %d",
@@ -1334,13 +1468,25 @@ String runCmd(String l, bool remote) {
     String o; for (JsonArray a : d.as<JsonArray>()) o += String("  ") + (const char *)(a[0] | "") + "\n";
     return o + fmt("%d redes guardadas", (int)netCount);
   }
+  if (w == "modo") {
+    if (arg == "mouse" || arg == "normal") { mouseSet(arg == "mouse"); return String("OK modo ") + (mouseMode ? "mouse (emparejar como Deskpet desde Bluetooth)" : "normal"); }
+    return mouseMode ? "modo mouse" : "modo normal";
+  }
+  if (w == "mouse") {
+    if (arg.startsWith("sens")) { mouseSens = constrain(arg.substring(4).toFloat(), 0.2f, 5.0f); prefs.putFloat("msens", mouseSens); }
+    else if (arg == "invx") { mouseInvX = !mouseInvX; prefs.putBool("minvx", mouseInvX); }
+    else if (arg == "invy") { mouseInvY = !mouseInvY; prefs.putBool("minvy", mouseInvY); }
+    return fmt("mouse: %s | BLE %s | sens %.2f | invx %d invy %d | sesgo giro %.1f %.1f dps", mouseMode ? "activo" : "apagado", hidConnected() ? "conectado" : "sin conectar", mouseSens, mouseInvX, mouseInvY, mbx, mby);
+  }
   if (w == "ble") {
+    if (mouseMode) return "ocupado: modo mouse activo (usa: modo normal)";
     if (arg == "on") { bleStart(); return "Bluetooth activado (visible como Deskpet)"; }
     if (arg == "off") { bleStop(); return "Bluetooth apagado"; }
     return bleOn ? "Bluetooth activo" : "Bluetooth apagado";
   }
   if (w == "blescan") {
     int secs = constrain(arg.length() ? arg.toInt() : 4, 1, 10);
+    if (mouseMode) return "ocupado: modo mouse activo (usa: modo normal)";
     bool was = bleOn; bleStart();
     NimBLEScan *sc = NimBLEDevice::getScan();
     sc->setActiveScan(true); sc->setInterval(100); sc->setWindow(99);
@@ -1446,6 +1592,7 @@ void setup() {
   g->begin(GFX_SKIP_OUTPUT_BEGIN);
   fb = g->getFramebuffer();
 
+  mouseSens = prefs.getFloat("msens", 1.0f); mouseInvX = prefs.getBool("minvx", false); mouseInvY = prefs.getBool("minvy", false);
   volume = prefs.getInt("vol", 75); brightness = prefs.getInt("bri", 85); micEnabled = prefs.getBool("mic", true);
 
   lv_init();
@@ -1492,7 +1639,8 @@ void loop() {
   handleTouch();
   handleButtons();
   handleImu();
-  petTick();
+  hidTick();
+  if (mouseMode) mouseUi(); else petTick();
   consumeBrain();
   static uint32_t lastFrame = 0;
   uint32_t now = millis();
