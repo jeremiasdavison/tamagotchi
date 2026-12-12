@@ -43,7 +43,7 @@
 #define QMI_ADDR 0x6B
 #define SW 240
 #define SH 240
-#define FW_VERSION "5.5"
+#define FW_VERSION "5.6"
 
 Arduino_DataBus *bus = new Arduino_ESP32SPI(LCD_DC, LCD_CS, LCD_SCK, LCD_MOSI, GFX_NOT_DEFINED);
 Arduino_GFX *panel = new Arduino_ST7789(bus, LCD_RST, 0, true, SW, SH);
@@ -116,7 +116,7 @@ bool portalOn = false, apiOn = false;
 volatile bool wifiOk = false, bridgeOk = false, timeOk = false;
 volatile int netCount = 0;
 String cfgBridge, cfgToken, discHost; int discPort = 8787;
-WiFiClientSecure secureClient;
+WiFiClientSecure *secureClient = nullptr;  // uno nuevo por pedido: reutilizarlo rompe el socket en el core 2.x
 bool bridgeHttps = false;
 String bridgeHost, bridgeOrigin;
 int bridgePort = 8787;
@@ -193,9 +193,9 @@ float headZ(float u, float v, float &ell) {
 #define MPMAX 1150
 #define EMAX 3600
 struct MP { float u, v, z, nx, ny, nz, ell, mouthW; };
-MP mp[MPMAX]; int mpN = 0;
-uint16_t ed[EMAX][2]; int eN = 0, featE = 0;
-int16_t psx[MPMAX], psy[MPMAX]; float pb[MPMAX];
+MP *mp = nullptr; int mpN = 0;  // tablas de la malla en PSRAM: liberan ~60 KB de RAM interna para TLS
+uint16_t (*ed)[2] = nullptr; int eN = 0, featE = 0;
+int16_t *psx = nullptr, *psy = nullptr; float *pb = nullptr;
 struct Strand { bool on; float x, y, vx, vy; int16_t from; uint16_t age, life; };
 Strand strands[70];
 uint16_t bgRow[SH];
@@ -227,6 +227,12 @@ float lipLF(float t, float &u, float &v, float s) { float x = t * 2 - 1; u = x *
 float jawF(float t, float &u, float &v, float s) { float a = -2.6f + t * 2.2f; float A = 0.6f * (1 - 0.22f * max(0.0f, 0.86f * sinf(a) - 0.25f)); u = s * fabsf(cosf(a)) * A * 0.985f; v = 0.86f * sinf(a) * 0.985f - 0.02f; return 0; }
 
 void buildMesh() {
+  if (!mp) {
+    mp = (MP *)ps_malloc(sizeof(MP) * MPMAX);
+    ed = (uint16_t(*)[2])ps_malloc(sizeof(uint16_t) * 2 * EMAX);
+    psx = (int16_t *)ps_malloc(sizeof(int16_t) * MPMAX); psy = (int16_t *)ps_malloc(sizeof(int16_t) * MPMAX);
+    pb = (float *)ps_malloc(sizeof(float) * MPMAX);
+  }
   for (int s = -1; s <= 1; s += 2) {
     stroke(lidF, s, 14); stroke(lashF, s, 12); stroke(browF, s, 16); stroke(noseF, s, 10); stroke(nostrilF, s, 8);
   }
@@ -235,7 +241,7 @@ void buildMesh() {
   int curves = mpN; featE = eN;
   // superficie: grilla con leve desorden triangulada (look poligonal limpio)
   const float SP = 0.046f; const int GC = 32, GR = 46;
-  static int16_t gi[GR][GC];
+  int16_t (*gi)[GC] = (int16_t(*)[GC])ps_malloc(sizeof(int16_t) * GR * GC);
   for (int r = 0; r < GR; r++)
     for (int c = 0; c < GC; c++) {
       float u = -0.72f + c * SP + frand(-0.3f, 0.3f) * SP, v = -0.93f + r * SP + frand(-0.3f, 0.3f) * SP;
@@ -248,6 +254,7 @@ void buildMesh() {
       if (r + 1 < GR) addEdge(p0, gi[r + 1][c]);
       if (r + 1 < GR && c + 1 < GC) { if (esp_random() & 1) addEdge(p0, gi[r + 1][c + 1]); else if (gi[r][c + 1] >= 0) addEdge(gi[r][c + 1], gi[r + 1][c]); }
     }
+  free(gi);
   for (int y = 0; y < SH; y++) bgRow[y] = C(mixc(W_BG_TOP, W_BG_BOT, y / (float)SH));
   Serial.printf("malla: %d puntos (%d de rasgos), %d aristas\n", mpN, curves, eN);
 }
@@ -772,8 +779,11 @@ bool beginBridge(HTTPClient &http, const String &path, int timeoutMs) {
   http.setTimeout(timeoutMs); http.setConnectTimeout(2500);
   bool ok;
   if (bridgeHttps) {
-    secureClient.setTimeout(timeoutMs / 1000 > 0 ? timeoutMs / 1000 : 1);
-    ok = http.begin(secureClient, bridgeOrigin + path);
+    if (secureClient) { secureClient->stop(); delete secureClient; }
+    secureClient = new WiFiClientSecure();
+    secureClient->setCACert(DESKPET_CA_ROOTS);
+    secureClient->setHandshakeTimeout(10);
+    ok = http.begin(*secureClient, bridgeOrigin + path);
   } else ok = http.begin(bridgeOrigin + path);
   if (!ok) return false;
   if (cfgToken.length()) {
@@ -1379,7 +1389,7 @@ void setup() {
   volume = prefs.getInt("vol", 75); brightness = prefs.getInt("bri", 85); micEnabled = prefs.getBool("mic", true);
 
   lv_init();
-  size_t bufPx = SW * 60;
+  size_t bufPx = SW * 40;
   lv_color_t *b1 = (lv_color_t *)heap_caps_malloc(bufPx * sizeof(lv_color_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
   lv_color_t *b2 = (lv_color_t *)heap_caps_malloc(bufPx * sizeof(lv_color_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
   lv_disp_draw_buf_init(&drawBuf, b1, b2, bufPx);
@@ -1395,8 +1405,6 @@ void setup() {
     uiMode = uiPref == "mesh" ? UI_MESH : UI_BOLSILLO;
   }
   applyUiChrome();
-  secureClient.setCACert(DESKPET_CA_ROOTS);
-  secureClient.setHandshakeTimeout(8);
   applyBrightness();
 
   Wire.begin(I2C_SDA, I2C_SCL, 400000);

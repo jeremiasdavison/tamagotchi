@@ -107,3 +107,10 @@ test("polished voice never clips and starts with silence", () => {
   for (let i = 0; i < out.length / 2; i++) peak = Math.max(peak, Math.abs(ov.getInt16(i * 2, true)));
   assert.ok(peak <= 24001, `pico ${peak}`);
 });
+
+test("a reply that already comes parsed as an object (Workers AI) still works", () => {
+  const turn = parseTurn({ reply: "Buenas noches.", expression: "happy" });
+  assert.equal(turn.reply, "Buenas noches.");
+  assert.equal(turn.expression, "happy");
+  assert.equal(parseTurn(undefined).reply, "No te entendí.");
+});

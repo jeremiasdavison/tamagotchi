@@ -34,15 +34,15 @@ export class DeskpetHub extends DurableObject<Env> {
   async fetch(req: Request): Promise<Response> {
     const url = new URL(req.url);
     try {
-      if (req.method === "GET" && url.pathname === "/poll") return this.poll();
-      if (req.method === "POST" && url.pathname === "/say") return this.say(await req.json().catch(() => ({})));
-      if (req.method === "POST" && url.pathname === "/brain") return this.brain(await req.json().catch(() => ({})));
-      if (req.method === "POST" && url.pathname === "/listen") return this.listen(req);
-      if (req.method === "POST" && url.pathname === "/config") return this.config(await req.json().catch(() => ({})));
-      if (req.method === "GET" && url.pathname === "/usage") return this.usage();
-      if (req.method === "GET" && (url.pathname === "/" || url.pathname === "")) return this.status();
-      if (req.method === "POST" && url.pathname === "/cron") return this.cron();
-      if (req.method === "POST" && url.pathname === "/agent") return this.launchAgent(await req.json().catch(() => ({})));
+      if (req.method === "GET" && url.pathname === "/poll") return await this.poll();
+      if (req.method === "POST" && url.pathname === "/say") return await this.say(await req.json().catch(() => ({})));
+      if (req.method === "POST" && url.pathname === "/brain") return await this.brain(await req.json().catch(() => ({})));
+      if (req.method === "POST" && url.pathname === "/listen") return await this.listen(req);
+      if (req.method === "POST" && url.pathname === "/config") return await this.config(await req.json().catch(() => ({})));
+      if (req.method === "GET" && url.pathname === "/usage") return await this.usage();
+      if (req.method === "GET" && (url.pathname === "/" || url.pathname === "")) return await this.status();
+      if (req.method === "POST" && url.pathname === "/cron") return await this.cron();
+      if (req.method === "POST" && url.pathname === "/agent") return await this.launchAgent(await req.json().catch(() => ({})));
       return json(404, {});
     } catch (err) {
       console.error(JSON.stringify({ event: "deskpet_error", message: err instanceof Error ? err.message : "error" }));
@@ -130,7 +130,10 @@ export class DeskpetHub extends DurableObject<Env> {
     return json(200, { ...turn, heard, ...(audio || {}), speech: true });
   }
 
-  private async replyTo(user: string): Promise<Turn> {
+  private async replyTo(question: string): Promise<Turn> {
+    // el modelo no sabe la fecha: se la damos en cada turno (hora de Buenos Aires)
+    const now = new Date().toLocaleString("es-AR", { timeZone: "America/Argentina/Buenos_Aires", weekday: "long", day: "numeric", month: "long", year: "numeric", hour: "2-digit", minute: "2-digit" });
+    const user = `[ahora: ${now}]\n${question}`;
     const provider = this.provider();
     if (provider) {
       const turn = await completeTurn(fetch, provider, this.history(), user);
@@ -141,8 +144,8 @@ export class DeskpetHub extends DurableObject<Env> {
     if (ai) {
       const out = (await ai.run("@cf/meta/llama-3.3-70b-instruct-fp8-fast", {
         messages: [{ role: "system", content: SYSTEM }, ...this.history(), { role: "user", content: user }],
-      })) as { response?: string };
-      const turn = parseTurn(out.response || "");
+      })) as { response?: unknown };
+      const turn = parseTurn(out.response ?? "");
       this.remember(user, turn.reply);
       return turn;
     }

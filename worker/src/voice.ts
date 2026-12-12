@@ -99,7 +99,9 @@ export interface Turn {
   expression: string;
 }
 
-export function parseTurn(raw: string): Turn {
+export function parseTurn(input: unknown): Turn {
+  // Workers AI devuelve el JSON ya parseado cuando el modelo responde JSON; OpenAI/xAI lo mandan como texto.
+  const raw = typeof input === "string" ? input : input == null ? "" : JSON.stringify(input);
   try {
     const data = JSON.parse(raw) as { reply?: string; expression?: string };
     const reply = String(data.reply || "").replace(/[*_`#]/g, "").trim().slice(0, 200);
