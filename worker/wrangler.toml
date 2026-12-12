@@ -23,6 +23,7 @@ binding = "AI"
 
 [[kv_namespaces]]
 binding = "AUDIO"
+id = "7867c9c278584498af562dac2657c07a"  # deskpet-bridge-AUDIO (creado en el primer deploy)
 
 [[durable_objects.bindings]]
 name = "DESKPET"
