@@ -1,0 +1,15 @@
+# Copiá este archivo a .dev.vars (está en .gitignore). No subas valores reales.
+# En producción: wrangler secret put NOMBRE  (no van en wrangler.toml).
+
+DESKPET_TOKEN=cambia-esto-por-un-token-largo
+# Una de las dos claves alcanza para STT, chat y TTS. Si no hay ninguna,
+# /brain puede usar Workers AI si más adelante agregás [ai] binding = "AI".
+XAI_API_KEY=
+OPENAI_API_KEY=
+LLM_MODEL=grok-4.7
+
+# Lecturas mudas del cron. Sin estas claves el cron no llama a nadie.
+COMPOSIO_API_KEY=
+COMPOSIO_BASE=https://backend.composio.dev
+COMPOSIO_USER_ID=default
+CURSOR_API_KEY=

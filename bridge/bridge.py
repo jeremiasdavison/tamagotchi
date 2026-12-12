@@ -742,9 +742,16 @@ class H(BaseHTTPRequestHandler):
                 if due:
                     save_reminders([x for x in r if x not in due])
                     for d in due:
-                        outbox.append({"say": clean("Le recuerdo: " + d["texto"]), "expression": "surprised", "wake": True})
+                        outbox.append({"card": {"kind": "reminder", "title": clean(d["texto"])[:48], "count": 0}})
                 msg = outbox.pop(0) if outbox else {}
-            return self._json(200, with_voice(msg, "say") if msg else {})
+            # /poll nunca habla. Un say viejo se convierte en tarjeta y se tira el audio.
+            if msg.get("say") and "card" not in msg:
+                msg = {"card": {"kind": "note", "title": clean(msg["say"])[:48], "count": 0}}
+            if msg.get("card"):
+                msg = {"card": msg["card"]}
+            else:
+                msg = {}
+            return self._json(200, msg)
         if self.path == "/usage":
             return self._json(200, usage_summary())
         if self.path == "/":
@@ -789,8 +796,8 @@ class H(BaseHTTPRequestHandler):
             return self._json(200, {"modelo": LLM_MODEL, "modelos": MODELS})
         if self.path == "/say":
             with lock:
-                outbox.append({"say": clean(body.get("text", "")), "expression": body.get("expression", "happy"), "wake": True})
-            return self._json(200, {"ok": True})
+                outbox.append({"card": {"kind": "note", "title": clean(body.get("text", ""))[:48], "count": 0}})
+            return self._json(200, {"ok": True, "speech": False})
         self._json(404, {})
 
     def log_message(self, *a):
