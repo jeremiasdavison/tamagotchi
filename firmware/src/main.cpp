@@ -43,7 +43,7 @@
 #define QMI_ADDR 0x6B
 #define SW 240
 #define SH 240
-#define FW_VERSION "5.7"
+#define FW_VERSION "5.8"
 
 Arduino_DataBus *bus = new Arduino_ESP32SPI(LCD_DC, LCD_CS, LCD_SCK, LCD_MOSI, GFX_NOT_DEFINED);
 Arduino_GFX *panel = new Arduino_ST7789(bus, LCD_RST, 0, true, SW, SH);
@@ -199,7 +199,8 @@ int16_t *psx = nullptr, *psy = nullptr; float *pb = nullptr;
 struct Strand { bool on; float x, y, vx, vy; int16_t from; uint16_t age, life; };
 Strand strands[70];
 uint16_t bgRow[SH];
-const RGB W_BG_TOP = {7, 7, 9}, W_BG_BOT = {0, 0, 0}, W_LINE = {120, 165, 225}, W_HOT = {225, 238, 255};
+const RGB W_BG_TOP = {0, 0, 0}, W_BG_BOT = {0, 0, 0},  // negro puro: un degradé oscuro se ve partido en RGB565
+ W_LINE = {120, 165, 225}, W_HOT = {225, 238, 255};
 
 int addPt(float u, float v) {
   if (mpN >= MPMAX) return -1;
@@ -441,7 +442,7 @@ void onBri(lv_event_t *e) { brightness = lv_slider_get_value(lv_event_get_target
 
 void buildUI() {
   lv_obj_t *scr = lv_scr_act();
-  lv_obj_set_style_bg_color(scr, LVC(0x040405), 0);
+  lv_obj_set_style_bg_color(scr, LVC(0x000000), 0);
   lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
   faceCanvas = lv_canvas_create(scr);
   lv_canvas_set_buffer(faceCanvas, fb, SW, SH, LV_IMG_CF_TRUE_COLOR);
@@ -1040,7 +1041,7 @@ void applyUiChrome() {
   } else {
     lv_obj_clear_flag(lblTime, LV_OBJ_FLAG_HIDDEN);
     lv_obj_clear_flag(lblBatt, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_set_style_bg_color(lv_scr_act(), lv_color_hex(0x040405), 0);
+    lv_obj_set_style_bg_color(lv_scr_act(), lv_color_hex(0x000000), 0);
   }
   bolsilloReset();
 }
