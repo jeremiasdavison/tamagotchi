@@ -23,14 +23,9 @@ Queda en la Mac, porque necesita la máquina: vault de Obsidian, `osascript`, Sp
 
 ## Voz y modelo
 
-Si hay `OPENAI_API_KEY`, STT es `gpt-4o-mini-transcribe`, el chat es `gpt-4o-mini` (o `LLM_MODEL` si empieza con `gpt`) y el TTS es `gpt-4o-mini-tts` en PCM. Si hay `XAI_API_KEY`, usa `https://api.x.ai` (`/v1/stt`, `/v1/chat/completions`, `/v1/tts`), igual que el bridge. Sin ninguna de las dos, `/brain` puede usar Workers AI si agregás esto a `wrangler.toml` y el modelo existe en tu cuenta:
+Si hay `OPENAI_API_KEY`, STT es `gpt-4o-mini-transcribe`, el chat usa el modelo elegido en el panel de la placa (`gpt-5.4-mini` por defecto; también `gpt-5.4-nano`, `gpt-4.1-mini`, `gpt-4o-mini`) y el TTS es `gpt-4o-mini-tts` con voz masculina formal (`cedar`). Si hay `XAI_API_KEY`, usa `https://api.x.ai` (`/v1/stt`, `/v1/chat/completions` con `grok-4.7`, `/v1/tts` con la voz `rex`). La voz se filtra para el parlante de 1" (paso alto, sin saturar).
 
-```toml
-[ai]
-binding = "AI"
-```
-
-El código llama a `@cf/meta/llama-3.1-8b-instruct` solo en ese caso, y sin audio.
+Sin ninguna de las dos claves, `/brain` contesta en texto con Workers AI (`@cf/meta/llama-3.3-70b-instruct-fp8-fast`, binding `[ai]` ya incluido en `wrangler.toml`).
 
 Un `/listen` hace tres llamadas HTTP dentro del request. El límite de CPU del Worker (30 s en el plan de pago, menos en el free) puede cortarlo antes que el timeout de 90 s de la placa. Si pasa, la respuesta es `expression: dizzy` y no se cobra un audio.
 

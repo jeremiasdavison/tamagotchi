@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { cardFromLegacySay, requestAuthorized, shapePoll } from "../src/contract.ts";
 import { cronPlan, cursorCard, quietHour, shouldFetchLatestMail } from "../src/proactive.ts";
-import { parseTurn, pcm16ToWav, pickProvider } from "../src/voice.ts";
+import { MODELS, parseTurn, pcm16ToWav, pickProvider, polishPcm, SYSTEM } from "../src/voice.ts";
 
 test("poll shape never carries speech fields", () => {
   const body = shapePoll({ kind: "mail", title: "Factura de la luz que es bastante larga", count: 3 });
@@ -80,4 +80,30 @@ test("model json becomes a short spoken turn", () => {
   const fallback = parseTurn("texto pelado");
   assert.equal(fallback.reply, "texto pelado");
   assert.equal(fallback.expression, "curious");
+});
+
+test("the model picked on the panel is used, and unknown ones are ignored", () => {
+  const env = { OPENAI_API_KEY: "o" };
+  assert.equal(pickProvider(env)?.model, MODELS.openai[0]);
+  assert.equal(pickProvider(env, "gpt-5.4-nano")?.model, "gpt-5.4-nano");
+  assert.equal(pickProvider(env, "grok-4.7")?.model, MODELS.openai[0]);
+  assert.equal(pickProvider({ XAI_API_KEY: "x" }, "gpt-5.4-nano")?.model, "grok-4.7");
+});
+
+test("system prompt names Deskpet and asks for formal Spanish", () => {
+  assert.ok(SYSTEM.startsWith("Tu nombre es Deskpet."));
+  assert.ok(!SYSTEM.includes("Sos Deskpet"));
+  assert.ok(SYSTEM.includes("usted"));
+});
+
+test("polished voice never clips and starts with silence", () => {
+  const n = 2400, raw = new Uint8Array(n * 2), v = new DataView(raw.buffer);
+  for (let i = 0; i < n; i++) v.setInt16(i * 2, i % 2 ? 32767 : -32768, true);
+  const out = polishPcm(raw, 24000), ov = new DataView(out.buffer);
+  const pad = Math.floor(24000 * 0.08);
+  assert.equal(out.length, (pad + n) * 2);
+  for (let i = 0; i < pad; i++) assert.equal(ov.getInt16(i * 2, true), 0);
+  let peak = 0;
+  for (let i = 0; i < out.length / 2; i++) peak = Math.max(peak, Math.abs(ov.getInt16(i * 2, true)));
+  assert.ok(peak <= 24001, `pico ${peak}`);
 });

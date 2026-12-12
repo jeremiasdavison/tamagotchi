@@ -5,9 +5,11 @@ MAIN = (ROOT / "firmware" / "src" / "main.cpp").read_text()
 FACE = (ROOT / "firmware" / "src" / "bolsillo.cpp").read_text()
 
 
-def test_bolsillo_is_the_default_and_mesh_stays_available():
-    assert 'prefs.getString("ui", "bolsillo")' in MAIN
-    assert 'arg == "mesh"' in MAIN
+def test_mesh_is_the_default_and_bolsillo_stays_available():
+    # La malla wireframe es la cara que eligió Jeremías (sin ojos); Bolsillo queda con "ui bolsillo".
+    assert 'prefs.getString("ui", "mesh")' in MAIN
+    assert "UiMode uiMode = UI_MESH" in MAIN
+    assert 'arg == "bolsillo"' in MAIN
     assert "bolsilloPaint" in MAIN
     assert "lv_obj_invalidate_area" in MAIN
     assert "EN CALMA" in FACE

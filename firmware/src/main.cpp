@@ -121,7 +121,7 @@ bool bridgeHttps = false;
 String bridgeHost, bridgeOrigin;
 int bridgePort = 8787;
 enum UiMode { UI_MESH, UI_BOLSILLO };
-UiMode uiMode = UI_BOLSILLO;
+UiMode uiMode = UI_MESH;  // cara por defecto: malla wireframe (Bolsillo con "ui bolsillo")
 InfoView infoQ[6];
 int infoN = 0;
 volatile int infoUnread = 0;
@@ -1391,7 +1391,7 @@ void setup() {
   lv_indev_drv_register(&indevDrv);
   buildUI();
   {
-    String uiPref = prefs.getString("ui", "bolsillo");
+    String uiPref = prefs.getString("ui", "mesh");
     uiMode = uiPref == "mesh" ? UI_MESH : UI_BOLSILLO;
   }
   applyUiChrome();

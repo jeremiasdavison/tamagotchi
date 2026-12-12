@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { cardFromLegacySay, json, shapePoll, type Card } from "./contract";
 import { cronPlan, cursorCard, shouldFetchLatestMail, type CronState } from "./proactive";
-import { completeTurn, parseTurn, pcm16ToWav, pickProvider, type Turn } from "./voice";
+import { completeTurn, MODELS, parseTurn, pcm16ToWav, pickProvider, polishPcm, SYSTEM, VOICE, type Provider, type Turn } from "./voice";
 
 interface ChatMsg {
   role: "user" | "assistant";
@@ -48,6 +48,11 @@ export class DeskpetHub extends DurableObject<Env> {
       console.error(JSON.stringify({ event: "deskpet_error", message: err instanceof Error ? err.message : "error" }));
       return json(200, { reply: "Se me trabó el cerebro.", expression: "dizzy" });
     }
+  }
+
+  /** Proveedor con el modelo elegido desde el panel de la placa. */
+  private provider(): Provider | null {
+    return pickProvider(this.env, this.meta("model"));
   }
 
   private meta(key: string): string {
@@ -114,7 +119,7 @@ export class DeskpetHub extends DurableObject<Env> {
   }
 
   private async listen(req: Request): Promise<Response> {
-    const provider = pickProvider(this.env);
+    const provider = this.provider();
     if (!provider) return json(200, { reply: "Falta la clave de voz en el worker.", expression: "sad", speech: false });
     const pcm = new Uint8Array(await req.arrayBuffer());
     if (pcm.byteLength < 16000 / 3) return json(200, { reply: "No te escuché.", expression: "curious" });
@@ -126,7 +131,7 @@ export class DeskpetHub extends DurableObject<Env> {
   }
 
   private async replyTo(user: string): Promise<Turn> {
-    const provider = pickProvider(this.env);
+    const provider = this.provider();
     if (provider) {
       const turn = await completeTurn(fetch, provider, this.history(), user);
       this.remember(user, turn.reply);
@@ -134,20 +139,17 @@ export class DeskpetHub extends DurableObject<Env> {
     }
     const ai = (this.env as Env & { AI?: { run: (model: string, input: unknown) => Promise<unknown> } }).AI;
     if (ai) {
-      const out = (await ai.run("@cf/meta/llama-3.1-8b-instruct", {
-        messages: [
-          { role: "system", content: "Respondé una sola oración corta en español." },
-          { role: "user", content: user },
-        ],
+      const out = (await ai.run("@cf/meta/llama-3.3-70b-instruct-fp8-fast", {
+        messages: [{ role: "system", content: SYSTEM }, ...this.history(), { role: "user", content: user }],
       })) as { response?: string };
-      const turn = parseTurn(JSON.stringify({ reply: out.response || "", expression: "happy" }));
+      const turn = parseTurn(out.response || "");
       this.remember(user, turn.reply);
       return turn;
     }
     return { reply: "No tengo cerebro configurado.", expression: "sad" };
   }
 
-  private async transcribe(provider: ReturnType<typeof pickProvider> & object, pcm: Uint8Array): Promise<string> {
+  private async transcribe(provider: Provider, pcm: Uint8Array): Promise<string> {
     const wav = pcm16ToWav(pcm, 16000);
     const form = new FormData();
     form.set("file", new File([wav], "voz.wav", { type: "audio/wav" }));
@@ -165,12 +167,12 @@ export class DeskpetHub extends DurableObject<Env> {
   }
 
   private async maybeSpeak(turn: Turn): Promise<{ audio: string; audio_rate: number } | null> {
-    const provider = pickProvider(this.env);
+    const provider = this.provider();
     if (!provider || !turn.reply) return null;
     const body =
       provider.name === "openai"
-        ? { model: "gpt-4o-mini-tts", voice: "cedar", input: turn.reply, response_format: "pcm" }
-        : { text: turn.reply, voice_id: "ara", language: "es-MX", output_format: { codec: "pcm", sample_rate: 24000 } };
+        ? { model: "gpt-4o-mini-tts", voice: VOICE.openai.voice, input: turn.reply, instructions: VOICE.openai.style, response_format: "pcm" }
+        : { text: turn.reply, voice_id: VOICE.xai.voice, language: VOICE.xai.language, output_format: { codec: "pcm", sample_rate: 24000 } };
     const path = provider.name === "openai" ? "/v1/audio/speech" : "/v1/tts";
     const res = await fetch(`${provider.base}${path}`, {
       method: "POST",
@@ -178,8 +180,9 @@ export class DeskpetHub extends DurableObject<Env> {
       body: JSON.stringify(body),
     });
     if (!res.ok) return null;
-    const pcm = new Uint8Array(await res.arrayBuffer());
-    if (!pcm.byteLength || pcm.byteLength > 1_500_000) return null;
+    const raw = new Uint8Array(await res.arrayBuffer());
+    if (!raw.byteLength || raw.byteLength > 1_500_000) return null;
+    const pcm = polishPcm(raw, 24000);
     const id = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
     await this.env.AUDIO.put(`pcm:${id}`, pcm, { expirationTtl: 600 });
     return { audio: `/audio/${id}`, audio_rate: 24000 };
@@ -187,24 +190,26 @@ export class DeskpetHub extends DurableObject<Env> {
 
   private config(body: unknown): Response {
     const model = typeof body === "object" && body && "modelo" in body ? String((body as { modelo: unknown }).modelo) : "";
-    if (model) this.setMeta("model", model.slice(0, 64));
-    return json(200, { modelo: this.meta("model") || pickProvider(this.env)?.model || "-" });
+    const provider = this.provider();
+    if (model && provider && MODELS[provider.name].includes(model)) this.setMeta("model", model);
+    const now = this.provider();
+    return json(200, { modelo: now?.model || "-", modelos: now ? MODELS[now.name] : [] });
   }
 
   private usage(): Response {
     return json(200, {
       claude_code: { bloque_tokens: 0, hoy_tokens: 0, semana_tokens: 0 },
-      cerebro: { proveedor: pickProvider(this.env)?.name || "ninguno", modelo: this.meta("model") || pickProvider(this.env)?.model || "-" },
+      cerebro: { proveedor: this.provider()?.name || "ninguno", modelo: this.provider()?.model || "-" },
       grok: { estado: this.env.XAI_API_KEY ? "clave presente" : "sin clave de xAI" },
     });
   }
 
   private status(): Response {
-    const provider = pickProvider(this.env);
+    const provider = this.provider();
     return json(200, {
       ok: true,
-      modelo: this.meta("model") || provider?.model || "-",
-      modelos: provider ? [provider.model] : [],
+      modelo: provider?.model || ((this.env as Env & { AI?: unknown }).AI ? "workers-ai" : "-"),
+      modelos: provider ? MODELS[provider.name] : [],
       voz: Boolean(provider),
       vault: false,
       composio: Boolean(this.env.COMPOSIO_API_KEY),

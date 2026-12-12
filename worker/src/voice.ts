@@ -5,19 +5,58 @@ export interface Provider {
   model: string;
 }
 
-export function pickProvider(env: {
-  OPENAI_API_KEY?: string;
-  XAI_API_KEY?: string;
-  LLM_MODEL?: string;
-}): Provider | null {
-  if (env.OPENAI_API_KEY) {
-    const model = env.LLM_MODEL && env.LLM_MODEL.startsWith("gpt") ? env.LLM_MODEL : "gpt-4o-mini";
-    return { name: "openai", base: "https://api.openai.com", key: env.OPENAI_API_KEY, model };
+/** Modelos que se pueden elegir desde el panel de la placa, por proveedor. El primero es el de por defecto. */
+export const MODELS: Record<Provider["name"], string[]> = {
+  openai: ["gpt-5.4-mini", "gpt-5.4-nano", "gpt-4.1-mini", "gpt-4o-mini"],
+  xai: ["grok-4.7"],
+};
+
+/** Proveedor según las claves cargadas. `override` es el modelo elegido en el panel (se ignora si no es de ese proveedor). */
+export function pickProvider(
+  env: { OPENAI_API_KEY?: string; XAI_API_KEY?: string; LLM_MODEL?: string },
+  override = "",
+): Provider | null {
+  const name: Provider["name"] | null = env.OPENAI_API_KEY ? "openai" : env.XAI_API_KEY ? "xai" : null;
+  if (!name) return null;
+  const list = MODELS[name];
+  const model = [override, env.LLM_MODEL || ""].find((m) => list.includes(m)) || list[0];
+  return name === "openai"
+    ? { name, base: "https://api.openai.com", key: env.OPENAI_API_KEY as string, model }
+    : { name, base: "https://api.x.ai", key: env.XAI_API_KEY as string, model };
+}
+
+/** Voz masculina, formal. OpenAI acepta instrucciones de estilo; xAI usa una voz fija. */
+export const VOICE = {
+  openai: { voice: "cedar", style: "Voz masculina profesional y serena, en español latinoamericano neutro. Dicción clara, ritmo pausado, tono formal y cordial. Nada robótico." },
+  xai: { voice: "rex", language: "es-MX" },
+};
+
+/**
+ * Deja la voz lista para el parlante de 1": saca graves (filtro paso alto ~200 Hz),
+ * limita el pico a ~-2.7 dBFS, suaviza el inicio y el final y suma 80 ms de silencio
+ * para que no se coma la primera sílaba. PCM 16 bit mono little endian.
+ */
+export function polishPcm(pcm: Uint8Array, rate = 24000): Uint8Array {
+  const n = Math.floor(pcm.byteLength / 2);
+  if (!n) return pcm;
+  const view = new DataView(pcm.buffer, pcm.byteOffset, n * 2);
+  const rc = 1 / (2 * Math.PI * 200), dt = 1 / rate, alpha = rc / (rc + dt);
+  const y = new Float32Array(n);
+  let py = 0, px = 0, peak = 1;
+  for (let i = 0; i < n; i++) {
+    const x = view.getInt16(i * 2, true);
+    py = alpha * (py + x - px); px = x; y[i] = py;
+    if (Math.abs(py) > peak) peak = Math.abs(py);
   }
-  if (env.XAI_API_KEY) {
-    return { name: "xai", base: "https://api.x.ai", key: env.XAI_API_KEY, model: env.LLM_MODEL || "grok-4.7" };
+  const k = Math.min(1, 24000 / peak), fade = Math.floor(rate * 0.012), pad = Math.floor(rate * 0.08);
+  const out = new Uint8Array((pad + n) * 2);
+  const ov = new DataView(out.buffer);
+  for (let i = 0; i < n; i++) {
+    let g = k;
+    if (i < fade) g *= i / fade; else if (i > n - fade) g *= (n - i) / fade;
+    ov.setInt16((pad + i) * 2, Math.max(-32768, Math.min(32767, Math.round(y[i] * g))), true);
   }
-  return null;
+  return out;
 }
 
 export function pcm16ToWav(pcm: Uint8Array, rate = 16000): Uint8Array {
@@ -48,8 +87,10 @@ export function pcm16ToWav(pcm: Uint8Array, rate = 16000): Uint8Array {
 
 const EXPRESSIONS = ["idle", "happy", "curious", "thinking", "sleepy", "sleep", "sad", "angry", "surprised", "love", "dizzy", "wink"];
 
-export const SYSTEM = `Sos Deskpet, un asistente de escritorio con pantalla de 240 px. Respondé SOLO un JSON {"reply":"...","expression":"happy"}.
-reply es lo que se dice en voz alta porque la persona acaba de preguntar. Una o dos oraciones, menos de 200 caracteres, español, sin markdown.
+export const SYSTEM = `Tu nombre es Deskpet. Eres el asistente de productividad de escritorio de Jeremías: un dispositivo con pantalla de 240 px, micrófono y parlante.
+Hablas en español neutro y formal, con trato de usted, claro y preciso, sin modismos regionales.
+Responde SOLO un JSON {"reply":"...","expression":"happy"}.
+reply es lo que se dice en voz alta porque la persona acaba de preguntar. Una o dos oraciones, menos de 200 caracteres, sin markdown.
 expression es una de: ${EXPRESSIONS.join(", ")}.
 No anuncies mails, calendario ni agentes por tu cuenta: eso llega mudo a la pantalla.`;
 
@@ -84,6 +125,8 @@ export async function completeTurn(
       model: provider.model,
       messages: [{ role: "system", content: SYSTEM }, ...history, { role: "user", content: user }],
       response_format: { type: "json_object" },
+      // gpt-5.x: sin razonamiento extra, es lo más rápido y barato para respuestas cortas
+      ...(provider.name === "openai" && provider.model.startsWith("gpt-5") ? { reasoning_effort: "none" } : {}),
     }),
   });
   if (!res.ok) throw new Error(`llm ${res.status}`);

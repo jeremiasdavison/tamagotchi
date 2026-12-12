@@ -22,7 +22,7 @@ Asistente de productividad de escritorio en una Waveshare ESP32-S3-Touch-LCD-1.5
 | Deslizar hacia arriba (desde abajo) en el panel | Cerrar el panel |
 | Deslizar hacia arriba desde abajo | Uso de IA: Claude Code (bloque de 5 h, hoy, semana), límites de la API del cerebro y estado de Grok |
 | Deslizar hacia la derecha | Avisos mudos (mails, recordatorios, agente). Un punto naranja aparece si hay algo sin leer. Toque o deslizar a la izquierda cierra |
-| Cara | `ui bolsillo` (default) o `ui mesh` por serial |
+| Cara | `ui mesh` (default, malla wireframe) o `ui bolsillo` por serial |
 | Mover o girar la placa | La cara reacciona con inercia (giroscopio) |
 | Sacudir | Se marea |
 

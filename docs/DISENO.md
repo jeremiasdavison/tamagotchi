@@ -47,4 +47,4 @@ Cuándo elegirlo: si lo que molesta es que "se mueve todo el tiempo y se ve mal"
 
 ## Decisión
 
-Quedó **Bolsillo**, en `firmware/src/bolsillo.cpp`, default de la placa. `ui mesh` vuelve a la malla. El framebuffer se reescribe solo cuando cambia la hora, la pila, el parpadeo, el punto de avisos o la expresión, y LVGL invalida esa franja (`lv_obj_invalidate_area`), no los 240×240. Hora y batería de Montserrat se ocultan en este modo para no mezclarlas con el bitmap. Cristal y Módulo siguen en el simulador como alternativas, no en el firmware.
+**Bolsillo** está en `firmware/src/bolsillo.cpp` y se activa con `ui bolsillo`; la cara por defecto sigue siendo la malla wireframe (`ui mesh`), que es la que eligió Jeremías. El framebuffer se reescribe solo cuando cambia la hora, la pila, el parpadeo, el punto de avisos o la expresión, y LVGL invalida esa franja (`lv_obj_invalidate_area`), no los 240×240. Hora y batería de Montserrat se ocultan en este modo para no mezclarlas con el bitmap. Cristal y Módulo siguen en el simulador como alternativas, no en el firmware.
