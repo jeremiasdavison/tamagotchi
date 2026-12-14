@@ -39,7 +39,7 @@ def test_poll_is_silent_and_keeps_a_standalone_card():
 
 def test_mac_bridge_poll_does_not_attach_voice():
     bridge = (ROOT / "bridge" / "bridge.py").read_text()
-    poll = bridge.split('if self.path.startswith("/poll")', 1)[1].split('if self.path == "/usage"', 1)[0]
+    poll = bridge.split('if self.path.startswith("/poll")', 1)[1].split('if self.path == "/control"', 1)[0]
     assert "with_voice" not in poll
 
 
@@ -49,3 +49,16 @@ def test_swipe_right_opens_info_and_https_bridge_is_supported():
     assert 'cfgBridge.startsWith("https://")' in MAIN
     assert "secureClient->setCACert(DESKPET_CA_ROOTS)" in MAIN  # un cliente TLS nuevo por pedido
     assert 'Authorization", String("Bearer ")' in MAIN
+
+
+def test_usage_panel_is_gone_and_control_panel_replaces_it():
+    assert "setUsage" not in MAIN and "usageWanted" not in MAIN and "/usage" not in MAIN
+    for needle in ("setControl(true)", '"/control"', '"/agenda"', "ctlOpen", "agendaWanted"):
+        assert needle in MAIN, needle
+
+
+def test_power_policy_scales_work_down_when_idle():
+    assert "WiFi.setSleep(WIFI_PS_MAX_MODEM)" in MAIN
+    assert "setCpuFrequencyMhz(80)" in MAIN and "setCpuFrequencyMhz(240)" in MAIN
+    assert "frameMs" in MAIN and "imuMs" in MAIN and "pollMs" in MAIN
+    assert "if (!screenOff && now - lastFrame >= frameMs)" in MAIN

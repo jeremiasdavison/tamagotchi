@@ -16,7 +16,7 @@ Pantalla: Waveshare ESP32-S3-Touch-LCD-1.54, ST7789 **240×240**, RGB565. El fir
 | `tools/cargar_wifi.py` | Pasa redes del Llavero de macOS por USB. No corre en la nube |
 | `host/` | Simulador y tests sin la placa. Ver abajo |
 
-No hay un frontend web del aparato. La "UI" es el framebuffer de 240×240 más dos pantallas LVGL (panel y uso de IA) que lo tapan.
+No hay un frontend web del aparato. La "UI" es el framebuffer de 240×240 más tres hojas LVGL (estado, control y hoy) que lo tapan.
 
 ## Cómo se dibuja un frame
 
@@ -50,10 +50,10 @@ El raster en CPython de un frame tardó ~21 ms en esta máquina. Ese número no 
 
 ## Entrada
 
-- **Táctil CST816** por I2C, leído en el `loop` (no en un timer de LVGL). El driver de LVGL solo recibe el dedo cuando el panel o la hoja de uso están abiertos.
+- **Táctil CST816** por I2C, leído en el `loop` (no en un timer de LVGL). El driver de LVGL solo recibe el dedo cuando alguna hoja (estado, control u hoy) está abierta.
 - Toque corto: `pat()` (rebote + expresión happy).
 - Mantener ~450 ms quieto: push-to-talk, si el micrófono está prendido.
-- Deslizar desde arriba: panel. Desde abajo: hoja de uso de IA.
+- Deslizar desde arriba: panel. Desde abajo: centro de control. Hacia la derecha: agenda de hoy y avisos.
 - Los primeros 4 s se tiran (el CST816 manda basura al boot). Menos de 3 muestras o menos de 60 ms se considera fantasma.
 - **BOOT (GPIO 0):** mute del mic. **GPIO 5:** volumen (toque sube, mantener baja). **GPIO 4:** suspende a deep sleep.
 - **QMI8658:** el giroscopio empuja la cabeza con un resorte. Sacudir pone `dizzy`. Esa física está en el mismo `loop` que el render.
@@ -69,7 +69,8 @@ La placa no abre TLS al modelo. `netTask` (núcleo 0) hace HTTP al bridge, puert
 | `POST /listen` | PCM 16 kHz, hasta 12 s | `netTask` (el render sigue) |
 | `POST /brain` | JSON de estado + texto | `netTask`, timeout 90 s |
 | `GET /poll` | cada 15 s, bandeja de `/say` y recordatorios | `netTask`, timeout 30 s |
-| `GET /usage` | al abrir la hoja de uso | `netTask` |
+| `GET/POST /control` | al abrir el control y al tocar un interruptor | `netTask` |
+| `GET /agenda` | al abrir "Hoy", luego cada 5 min | `netTask` |
 | `POST /config` | cambio de modelo | `netTask` |
 | `GET /audio/ID` | PCM de la voz | `playUrl` bloquea `netTask` hasta que termina el audio, así que durante la frase no hay poll |
 | `POST /cmd` | el bridge le pega a la placa | el comando corre en el `loop` de la UI |
@@ -103,3 +104,16 @@ python3 poc.py
 `pytest` cubre gestos, prioridad de expresiones, el JSON de `/poll` (y el hecho de que una `card` sola hoy se descarta), el cuerpo de `POST /v1/agents`, la firma del webhook y el plan de lecturas de Composio. `poc.py` escribe `docs/previews/*.png` y `docs/previews/poc-report.json`.
 
 En esta corrida: **32 tests, ok**. La sesión simulada fue: toque → `pat` / cara `happy`; swipe desde arriba → `panel_open`; swipe para cerrar → `panel_close`; mantener → `listen_start` y cara `curious`.
+
+## Energía
+
+`powerTick` (una vez por segundo, dentro de `petTick`) elige un estado según el uso y `applyPower` ajusta todo junto:
+
+| Estado | Cuándo | CPU | Cuadro | IMU | `/poll` | Pantalla |
+|---|---|---|---|---|---|---|
+| activa | uso reciente (< 60 s), hablando, paneles abiertos | 240 MHz | 33 ms | 10 ms | 15 s | brillo elegido |
+| reposo | 60 s sin uso | 160 MHz | 66 ms | 20 ms | 30 s | brillo elegido |
+| tenue | 5 min sin uso (2 de noche) | 80 MHz | 125 ms | 40 ms | 60 s | 4 % |
+| apagada | 10 min sin uso (5 de noche), solo con batería | 80 MHz | sin render | 50 ms | 90 s | 0 %; un toque sostenido, botón o sacudida la prende |
+
+Además `WiFi.setSleep(WIFI_PS_MAX_MODEM)`. El comando serial `energia` muestra el estado y por qué la placa sigue "ocupada".

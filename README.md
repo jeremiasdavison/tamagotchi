@@ -22,8 +22,8 @@ Asistente de productividad de escritorio en una Waveshare ESP32-S3-Touch-LCD-1.5
 | Mantener apretada la pantalla | Hablarle, solo si el micrófono está prendido (soltar = envía) |
 | Deslizar hacia abajo desde arriba | Panel: hora, WiFi, cerebro IA, batería, Bluetooth, modelo de IA, volumen, brillo y Suspender |
 | Deslizar hacia arriba (desde abajo) en el panel | Cerrar el panel |
-| Deslizar hacia arriba desde abajo | Uso de IA: Claude Code (bloque de 5 h, hoy, semana), límites de la API del cerebro y estado de Grok |
-| Deslizar hacia la derecha | Avisos mudos (mails, recordatorios, agente). Un punto naranja aparece si hay algo sin leer. Toque o deslizar a la izquierda cierra |
+| Deslizar hacia arriba desde abajo | Centro de control: interruptores por conector (Vault, Gmail, Calendario, Granola, Mac, agentes), modos Todo / Foco / Privado y "Nueva charla" |
+| Deslizar hacia la derecha | Hoy: agenda del día (Google Calendar) y, debajo, los avisos mudos. Un punto dorado indica avisos sin leer. Deslizar a la izquierda cierra |
 | Imagen principal | `ui ring` (default, anillo de partículas), `ui mesh` (cara wireframe) o `ui bolsillo` por serial |
 | Mover o girar la placa | La cara reacciona con inercia (giroscopio) |
 | Sacudir | Se marea |

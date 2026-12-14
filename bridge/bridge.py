@@ -8,6 +8,8 @@ Endpoints (puerto 8787, anunciado por mDNS como _deskpet._tcp):
   POST /listen   <- audio PCM 16 kHz mono de la placa (+ estado en X-Deskpet-State)
   POST /brain    <- evento de texto + estado
   GET  /poll     <- ¿hay algo para decir? (recordatorios, mensajes)
+  GET  /control  <- conectores prendidos/apagados en esta charla; POST cambia uno, abre charla nueva o modo privado
+  GET  /agenda   <- eventos de hoy del calendario
   GET  /audio/ID <- la voz de la respuesta (PCM 16 kHz)
   POST /say      <- cualquier programa de la Mac le hace decir algo: {"text": "...", "expression": "happy"}
 
@@ -23,6 +25,9 @@ from pathlib import Path
 
 import anthropic
 from anthropic import beta_tool
+
+import control as ctl
+import vault_write
 
 HERE = Path(__file__).resolve().parent
 DATA = HERE / "data"; DATA.mkdir(exist_ok=True)
@@ -87,6 +92,38 @@ if LLM_MODEL and LLM_MODEL not in MODELS and MODELS:
 lock = threading.Lock()
 outbox: list[dict] = []
 history: list[dict] = []
+
+
+def _save_fixed(fixed: list):
+    cfg["conectores_fijos"] = fixed
+    CONFIG.write_text(json.dumps(cfg, indent=2, ensure_ascii=False))
+
+
+control = ctl.Control(cfg.get("conectores_fijos", []), _save_fixed)
+
+
+def clear_history():
+    global history
+    history = []
+
+
+def available_connectors() -> set:
+    ids = {"vault", "mac", "agentes"}
+    if composio:
+        ids |= set(ctl.COMPOSIO_IDS)
+    if not USE_GROK:
+        ids.add("web")  # la búsqueda web es una herramienta del servidor de Anthropic
+    return ids
+
+
+def begin_turn():
+    """Una charla que lleva 30 minutos quieta se da por terminada: historial y conectores vuelven a lo normal."""
+    if control.expired():
+        clear_history(); control.reset()
+        print("[control] charla nueva por inactividad")
+    control.touch()
+
+
 turn = {}
 audio_cache: dict[str, bytes] = {}
 
@@ -114,7 +151,8 @@ def vault_sync():
         if not (VAULT / ".git").exists():
             subprocess.run(["git", "clone", "-q", "--depth", "1", VAULT_REPO, str(VAULT)], timeout=300, check=True)
         else:
-            subprocess.run(["git", "-C", str(VAULT), "pull", "-q", "--ff-only"], timeout=120)
+            subprocess.run(["git", "-C", str(VAULT), "pull", "-q", "--rebase", "--autostash"], timeout=120)
+            subprocess.run(["git", "-C", str(VAULT), "push", "-q"], timeout=120, capture_output=True)  # sube lo que haya quedado sin subir
         print(f"[vault] sincronizado ({len(list(VAULT.rglob('*.md')))} notas)")
     except Exception as e:
         print("[vault] no pude sincronizar:", e)
@@ -202,76 +240,26 @@ def listar_vault(carpeta: str = "") -> str:
     return "\n".join(items[:80])
 
 
-# ------------------------------------------------------------------ uso de IA (Claude Code local + API del cerebro)
-_cc_cache = {"t": 0, "data": None}
-
-
-def claude_code_usage() -> dict:
-    if time.time() - _cc_cache["t"] < 60 and _cc_cache["data"]:
-        return _cc_cache["data"]
-    now = datetime.now().astimezone()
-    week_ago, seen, msgs = now - timedelta(days=7), set(), []
-    for f in (Path.home() / ".claude" / "projects").rglob("*.jsonl"):
-        try:
-            if datetime.fromtimestamp(f.stat().st_mtime).astimezone() < week_ago:
-                continue
-            for line in f.open(errors="ignore"):
-                if '"usage"' not in line:
-                    continue
-                try:
-                    d = json.loads(line)
-                except ValueError:
-                    continue
-                m = d.get("message") or {}
-                u, key = m.get("usage"), m.get("id") or d.get("requestId")
-                if not u or not d.get("timestamp") or key in seen:
-                    continue
-                seen.add(key)
-                ts = datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00")).astimezone()
-                if ts < week_ago:
-                    continue
-                tok = u.get("input_tokens", 0) + u.get("output_tokens", 0) + u.get("cache_creation_input_tokens", 0)
-                msgs.append((ts, tok, u.get("cache_read_input_tokens", 0)))
-        except OSError:
-            continue
-    msgs.sort()
-    # bloque de 5 h como lo cuenta Claude: empieza en la hora redonda del primer mensaje
-    block_start = None
-    for ts, _, _ in msgs:
-        if block_start is None or ts >= block_start + timedelta(hours=5):
-            block_start = ts.replace(minute=0, second=0, microsecond=0)
-    active = block_start and now < block_start + timedelta(hours=5)
-    blk = [m for m in msgs if active and m[0] >= block_start]
-    today = [m for m in msgs if m[0].date() == now.date()]
-    data = {
-        "bloque_tokens": sum(m[1] for m in blk), "bloque_mensajes": len(blk),
-        "bloque_reinicia": (block_start + timedelta(hours=5)).strftime("%H:%M") if active else None,
-        "hoy_tokens": sum(m[1] for m in today), "hoy_mensajes": len(today),
-        "semana_tokens": sum(m[1] for m in msgs), "semana_mensajes": len(msgs),
-        "semana_cache_leido": sum(m[2] for m in msgs),
-    }
-    _cc_cache.update(t=time.time(), data=data)
-    return data
-
-
-def usage_summary() -> dict:
-    out = {"claude_code": claude_code_usage(), "cerebro": {"proveedor": PROVIDER, "modelo": LLM_MODEL, **LIMITS}}
-    if XAI_KEY:
-        try:
-            req = urllib.request.Request("https://api.x.ai/v1/api-key", headers={"Authorization": f"Bearer {XAI_KEY}"})
-            k = json.load(urllib.request.urlopen(req, timeout=8))
-            out["grok"] = {"estado": "bloqueada" if k.get("api_key_blocked") or k.get("team_blocked") else "activa", "nombre": k.get("name", "")}
-        except Exception as e:
-            out["grok"] = {"estado": f"error: {e}"}
-    else:
-        out["grok"] = {"estado": "sin clave de xAI cargada"}
-    return out
-
-
+# ------------------------------------------------------------------ escribir en el vault (GitHub)
 @beta_tool
-def uso_ia() -> str:
-    """Uso y límites de IA de Jeremías: Claude Code en esta Mac (bloque de 5 h, hoy, semana) y la API que usa AI Square (límites restantes por minuto, tokens de hoy)."""
-    return json.dumps(usage_summary(), ensure_ascii=False)
+def guardar_en_vault(texto: str, ruta: str = "hoy", modo: str = "agregar") -> str:
+    """Guarda algo en el vault de Jeremías (Obsidian sincronizado con GitHub) y lo sube. Usala SOLO cuando él pida guardar, anotar o registrar algo en su vault.
+    Por defecto lo agrega como viñeta en la sección Notas de su Daily Report de hoy. Para otra nota, pasá la ruta que devolvió buscar_en_vault; para crear una nueva, modo "nueva".
+    No borra ni pisa nada, no crea carpetas y no toca CLAUDE.md. Si algo falla, decile qué pasó.
+
+    Args:
+        texto: Lo que hay que guardar, claro y breve, en español.
+        ruta: "hoy" (Daily Report de hoy) o la ruta de una nota dentro del vault, ej. "Projects/AI Square.md".
+        modo: "agregar" (suma al final de la nota; la crea si no existe) o "nueva" (solo crea; falla si ya existe).
+    """
+    try:
+        msg = vault_write.guardar(VAULT, ruta, texto, modo)
+    except vault_write.VaultError as e:
+        return f"No se guardó: {e}"
+    except Exception as e:  # git no instalado, sin red, etc.
+        return f"No se guardó: {e}"
+    print(f"[vault] {msg}")
+    return msg
 
 
 # ------------------------------------------------------------------ agentes de código en una terminal nueva
@@ -469,7 +457,7 @@ def cara(expresion: str) -> str:
     return "ok"
 
 
-TOOLS = [placa, uso_ia, listar_proyectos, lanzar_agente_codigo, buscar_en_vault, leer_nota, listar_vault, hora_y_fecha, clima, recordatorio, ver_recordatorios, anotar,
+TOOLS = [placa, listar_proyectos, lanzar_agente_codigo, buscar_en_vault, leer_nota, listar_vault, guardar_en_vault, hora_y_fecha, clima, recordatorio, ver_recordatorios, anotar,
          notificacion_mac, abrir, musica, volumen, estado_mac, cara,
          {"type": "web_search_20260318", "name": "web_search", "max_uses": 2}]
 
@@ -481,7 +469,8 @@ Antes de responder llamá a `cara` con la expresión que acompaña lo que decís
 Tenés acceso a la base de conocimiento personal de Jeremías (su vault de Obsidian en GitHub). Cuando pregunte por sus proyectos, clientes, reuniones, decisiones, metas, aprendizajes o cualquier cosa suya, primero usá `buscar_en_vault`, después `leer_nota` con la nota más relevante (siempre leela, no respondas solo con el nombre de la nota), y respondé con el dato concreto que encontraste (resumido para decir en voz alta).
 Tenés control total de tu propio cuerpo, la placa ESP32-S3, con la herramienta `placa` (WiFi, Bluetooth, sensores, batería, brillo, volumen, micrófono, panel, sonidos, reinicio). Usala cuando te pidan algo de la placa o necesites datos de ella.
 Podés lanzar agentes de código (Claude Code o Grok Build) en una terminal nueva de la Mac con `lanzar_agente_codigo`; usá `listar_proyectos` para elegir la carpeta. Antes de lanzarlo, decile en voz alta qué agente, en qué carpeta y con qué tarea, y esperá su confirmación en el próximo mensaje.
-Si pregunta por su uso o límites de IA, usá `uso_ia`.
+Si pide guardar, anotar o registrar algo en su vault, usá `guardar_en_vault` y confirmale en voz alta dónde quedó (por defecto, su Daily Report de hoy).
+Algunos conectores pueden estar apagados en esta charla (el estado del dispositivo lo indica): no los uses ni los menciones, y si los necesita, decile que los prenda en el panel.
 Para hora, clima, recordatorios, música, volumen, abrir apps, avisos en la Mac o info de internet, usá la herramienta que corresponda.
 Si tenés herramientas `composio__...`, son las apps de Jeremías conectadas por Composio (mail, calendario, Notion, GitHub, Slack, etc.): usalas cuando te pida algo de esas apps. Primero `composio__COMPOSIO_SEARCH_TOOLS` con la tarea en palabras simples, después `composio__COMPOSIO_MULTI_EXECUTE_TOOL` con la herramienta que encontraste. Antes de mandar, publicar, borrar o pagar algo, confirmá con él en voz alta qué vas a hacer y esperá su sí en el próximo mensaje.
 
@@ -503,16 +492,19 @@ GROK_TOOLS = [t for t in TOOLS if hasattr(t, "to_dict")]
 
 def think_grok(msgs: list) -> str:
     """Bucle de herramientas con Grok (API de chat de xAI)."""
-    tools = [{"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.input_schema}} for t in GROK_TOOLS]
-    by_name = {t.name: t for t in GROK_TOOLS}
+    live = [t for t in GROK_TOOLS if control.tool_allowed(t.name)]
+    tools = [{"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.input_schema}} for t in live]
+    by_name = {t.name: t for t in live}
     mcp_names = {}
-    if composio and composio.wait(0.1):
+    if control.composio_visible() and composio and composio.wait(0.1):
         specs = composio.function_specs("composio__")
         tools += specs
         mcp_names = {sp["function"]["name"]: t.name for sp, t in zip(specs, composio.tools)}
     convo = [{"role": "system", "content": SYSTEM}] + msgs
     for _ in range(8):
-        req = {"model": LLM_MODEL, "messages": convo, "tools": tools}
+        req = {"model": LLM_MODEL, "messages": convo}
+        if tools:
+            req["tools"] = tools
         if PROVIDER == "openai" and LLM_MODEL.startswith("gpt-5"):
             req["reasoning_effort"] = "none"
         res = json.loads(api_post("/v1/chat/completions", json.dumps(req).encode(), "application/json", timeout=90))
@@ -526,7 +518,8 @@ def think_grok(msgs: list) -> str:
             try:
                 args = json.loads(c["function"]["arguments"] or "{}")
                 if c["function"]["name"] in mcp_names:
-                    out = composio.call(mcp_names[c["function"]["name"]], args)
+                    real = mcp_names[c["function"]["name"]]
+                    out = control.composio_check(real, args) or composio.call(real, args)
                 else:
                     out = fn.call(args) if fn else "Herramienta desconocida."
             except Exception as e:
@@ -539,9 +532,10 @@ def think_grok(msgs: list) -> str:
 def think(event: dict) -> dict:
     global history
     turn.clear()
+    begin_turn()
     if USE_GROK:
         state = (f"[estado del dispositivo: batería {event.get('battery')}%, "
-                 f"hora {datetime.now():%H:%M}, evento: {event.get('event')}]")
+                 f"hora {datetime.now():%H:%M}, evento: {event.get('event')}] {control.state_note()}").strip()
         user = f"{state}\n{event.get('text') or '(sin texto)'}"
         try:
             text = think_grok(history[-12:] + [{"role": "user", "content": user}]) or "..."
@@ -558,16 +552,20 @@ def think(event: dict) -> dict:
                 out[k] = turn[k]
         return out
     state = (f"[estado del dispositivo: batería {event.get('battery')}%, "
-             f"hora {datetime.now():%H:%M}, evento: {event.get('event')}]")
+             f"hora {datetime.now():%H:%M}, evento: {event.get('event')}] {control.state_note()}").strip()
     user = f"{state}\n{event.get('text') or '(sin texto)'}"
     msgs = history[-12:] + [{"role": "user", "content": user}]
+    live = [t for t in TOOLS if control.tool_allowed(t["name"] if isinstance(t, dict) else t.name)]
     try:
-        runner = client.beta.messages.tool_runner(
-            model=MODEL, max_tokens=4000, system=SYSTEM, tools=TOOLS, messages=msgs,
-            output_config={"effort": "low"}, max_iterations=8,
-            betas=["server-side-fallback-2026-07-01"], fallbacks="default",
-        )
-        final = runner.until_done()
+        if live:
+            runner = client.beta.messages.tool_runner(
+                model=MODEL, max_tokens=4000, system=SYSTEM, tools=live, messages=msgs,
+                output_config={"effort": "low"}, max_iterations=8,
+                betas=["server-side-fallback-2026-07-01"], fallbacks="default",
+            )
+            final = runner.until_done()
+        else:  # modo privado: solo conversar
+            final = client.messages.create(model=MODEL, max_tokens=4000, system=SYSTEM, messages=msgs, output_config={"effort": "low"})
     except anthropic.AuthenticationError:
         return {"reply": "No tengo cerebro conectado. En la Mac corré ant auth login.", "expression": "sad"}
     except anthropic.APIConnectionError:
@@ -589,28 +587,49 @@ def think(event: dict) -> dict:
     return out
 
 
+# ------------------------------------------------------------------ agenda de hoy (Google Calendar vía Composio)
+_agenda = {"t": 0.0, "dia": "", "data": None}
+
+
+def agenda_hoy(force: bool = False) -> dict:
+    now = datetime.now().astimezone()
+    dia = now.date().isoformat()
+    if not force and _agenda["data"] and _agenda["dia"] == dia and time.time() - _agenda["t"] < 180:
+        return _agenda["data"]
+    res = {"fecha": dia, "eventos": [], "estado": "ok", "act": now.strftime("%H:%M")}
+    if not composio:
+        res["estado"] = "sin_composio"
+    elif not composio.wait(8):
+        res["estado"] = "error"; res["msg"] = "Composio no responde"
+    else:
+        ini = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        args = {"tools": [{"tool_slug": "GOOGLECALENDAR_EVENTS_LIST", "arguments": {
+            "calendarId": "primary", "timeMin": ini.isoformat(), "timeMax": (ini + timedelta(days=1)).isoformat(),
+            "singleEvents": True, "orderBy": "startTime", "maxResults": 30}}],
+            "sync_response_to_workbench": False, "thought": "agenda de hoy", "current_step": "FETCHING_EVENTS"}
+        try:
+            raw = composio.call("COMPOSIO_MULTI_EXECUTE_TOOL", args, limit=400000)
+            d = json.loads(raw)
+            r0 = ((d.get("data") or {}).get("results") or [{}])[0]
+            err = r0.get("error") or (r0.get("response") or {}).get("error") or d.get("error")
+            if err:
+                res["estado"] = "sin_conexion" if "connection" in str(err).lower() else "error"
+                res["msg"] = str(err)[:120]
+            else:
+                res["eventos"] = ctl.parse_agenda(d, now)
+        except Exception as e:  # noqa: BLE001
+            res["estado"] = "error"; res["msg"] = str(e)[:120]
+    if res["estado"] == "ok":
+        _agenda.update(t=time.time(), dia=dia, data=res)
+    return res
+
+
 # ------------------------------------------------------------------ voz (OpenAI o xAI)
-LIMITS = {"tokens_hoy": 0, "pedidos_hoy": 0, "dia": datetime.now().date().isoformat()}
-
-
 def api_post(path: str, data: bytes, ctype: str, timeout=60) -> bytes:
     req = urllib.request.Request(f"{API_BASE}{path}", data=data, method="POST",
                                  headers={"Authorization": f"Bearer {API_KEY}", "Content-Type": ctype})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         body = r.read()
-        if path.endswith("/chat/completions"):
-            h = r.headers
-            for k in ("limit-requests", "remaining-requests", "limit-tokens", "remaining-tokens", "reset-requests", "reset-tokens"):
-                if h.get(f"x-ratelimit-{k}"):
-                    LIMITS[k] = h.get(f"x-ratelimit-{k}")
-            today = datetime.now().date().isoformat()
-            if LIMITS["dia"] != today:
-                LIMITS.update(tokens_hoy=0, pedidos_hoy=0, dia=today)
-            try:
-                LIMITS["tokens_hoy"] += json.loads(body).get("usage", {}).get("total_tokens", 0)
-            except Exception:
-                pass
-            LIMITS["pedidos_hoy"] += 1
         return body
 
 
@@ -752,8 +771,10 @@ class H(BaseHTTPRequestHandler):
             else:
                 msg = {}
             return self._json(200, msg)
-        if self.path == "/usage":
-            return self._json(200, usage_summary())
+        if self.path == "/control":
+            return self._json(200, {**control.snapshot(available_connectors()), "charla": len(history) // 2, "modelo": LLM_MODEL})
+        if self.path.startswith("/agenda"):
+            return self._json(200, agenda_hoy(force="refresh" in self.path))
         if self.path == "/":
             return self._json(200, {"ok": True, "modelo": LLM_MODEL if USE_GROK else MODEL, "modelos": MODELS, "voz": VOICE, "vault": (VAULT / ".git").exists(),
                                     "composio": bool(composio and composio.session), "herramientas_composio": len(composio.tools) if composio else 0})
@@ -794,6 +815,11 @@ class H(BaseHTTPRequestHandler):
                 CONFIG.write_text(json.dumps(cfg, indent=2, ensure_ascii=False))
                 print(f"[config] modelo -> {m}")
             return self._json(200, {"modelo": LLM_MODEL, "modelos": MODELS})
+        if self.path == "/control":
+            if control.apply(body):
+                clear_history()
+            print(f"[control] {body} -> apagado: {control.apagados() or '-'}{' | privado' if control.privado else ''}")
+            return self._json(200, {**control.snapshot(available_connectors()), "charla": len(history) // 2, "modelo": LLM_MODEL})
         if self.path == "/say":
             with lock:
                 outbox.append({"card": {"kind": "note", "title": clean(body.get("text", ""))[:48], "count": 0}})

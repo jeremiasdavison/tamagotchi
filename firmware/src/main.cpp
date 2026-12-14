@@ -44,7 +44,7 @@
 #define QMI_ADDR 0x6B
 #define SW 240
 #define SH 240
-#define FW_VERSION "5.9"
+#define FW_VERSION "6.0"
 
 Arduino_DataBus *bus = new Arduino_ESP32SPI(LCD_DC, LCD_CS, LCD_SCK, LCD_MOSI, GFX_NOT_DEFINED);
 Arduino_GFX *panel = new Arduino_ST7789(bus, LCD_RST, 0, true, SW, SH);
@@ -107,8 +107,15 @@ bool micEnabled = true, bleOn = false;
 uint32_t tRender = 0, tLvgl = 0, frames = 0, fpsShown = 0;
 uint32_t volShownUntil = 0;
 String subText; uint32_t subUntil = 0;
-bool panelOpen = false, usageOpen = false;
-volatile bool usageWanted = false, usageNew = false; String usageJson;
+bool panelOpen = false, ctlOpen = false;
+// panel de control (conectores, charla, modo privado) y agenda de hoy: los pide la placa, los atiende el cerebro
+volatile bool ctlWanted = false, ctlNew = false, agendaWanted = false, agendaNew = false;
+String ctlJson, agendaJson, ctlOut[4]; volatile int ctlOutN = 0;
+// energía: cuánto trabaja la placa según el uso (se decide una vez por segundo en powerTick)
+enum Pw { PW_ACTIVE, PW_IDLE, PW_DIM, PW_OFF };
+Pw pw = PW_ACTIVE; bool screenOff = false;
+volatile uint32_t pollMs = 15000, infoMs = 60000;
+uint32_t frameMs = 33, imuMs = 10, touchMs = 0;
 
 // ---------------------------------------------------------------- red / cerebro / voz
 WiFiMulti wifiMulti;
@@ -385,7 +392,7 @@ static lv_disp_draw_buf_t drawBuf;
 static lv_disp_drv_t dispDrv;
 static lv_indev_drv_t indevDrv;
 lv_obj_t *faceCanvas, *lblTime, *lblBatt, *lblSub, *volBox, *volBar, *volLbl;
-lv_obj_t *iPnl, *iList, *iCount, *uPnl, *uBlock, *uBlockSub, *uHoy, *uSem, *uApiTitle, *uReq, *uReqBar, *uTok, *uTokBar, *uApiHoy, *uGrok, *pBtSub, *ddModel, *pnl, *pTime, *pDate, *pWifi, *pWifiSub, *pBrain, *pBrainSub, *pBatt, *pBattSub, *pBattBar, *pBt, *pBars[3], *pFoot, *sVol = nullptr, *sBri;
+lv_obj_t *iPnl, *iList, *iDate, *iAgenda, *iAvLbl, *cPnl, *cRows, *cFoot, *cChip[3], *cRemember, *pBtSub, *ddModel, *pnl, *pTime, *pDate, *pWifi, *pWifiSub, *pBrain, *pBrainSub, *pBatt, *pBattSub, *pBattBar, *pBattIcon, *pBt, *pFoot, *sVol = nullptr, *sBri;
 volatile bool tpDown = false; volatile int tpX = 0, tpY = 0;
 
 void flushCb(lv_disp_drv_t *d, const lv_area_t *a, lv_color_t *c) {
@@ -393,7 +400,7 @@ void flushCb(lv_disp_drv_t *d, const lv_area_t *a, lv_color_t *c) {
   lv_disp_flush_ready(d);
 }
 void touchCb(lv_indev_drv_t *, lv_indev_data_t *data) {
-  data->state = (tpDown && (panelOpen || usageOpen || infoOpen)) ? LV_INDEV_STATE_PR : LV_INDEV_STATE_REL;
+  data->state = (tpDown && (panelOpen || ctlOpen || infoOpen)) ? LV_INDEV_STATE_PR : LV_INDEV_STATE_REL;
   data->point.x = tpX; data->point.y = tpY;
 }
 
@@ -401,49 +408,154 @@ extern uint32_t ringUs[3];
 extern volatile bool suspendWanted;
 void onModel(lv_event_t *e);
 void bleStop();
+// paleta y piezas comunes de los paneles
+#define COL_BG 0x050506
+#define COL_CARD 0x101114
+#define COL_LINE 0x1d1f24
+#define COL_TXT 0xf2f3f5
+#define COL_SUB 0x8b9099
+#define COL_MUTE 0x5a5f68
+#define COL_GOLD 0xF5C418
+#define COL_GREEN 0x7fd18b
+#define COL_BLUE 0x78a6ff
+#define COL_RED 0xe5736a
 lv_obj_t *label(lv_obj_t *parent, const lv_font_t *f, uint32_t col, const char *txt) {
   lv_obj_t *l = lv_label_create(parent);
   lv_obj_set_style_text_font(l, f, 0); lv_obj_set_style_text_color(l, LVC(col), 0);
   lv_label_set_text(l, txt);
   return l;
 }
+lv_obj_t *plain(lv_obj_t *parent, int w, int h) {  // contenedor transparente sin borde ni scroll
+  lv_obj_t *o = lv_obj_create(parent);
+  lv_obj_set_size(o, w, h);
+  lv_obj_set_style_bg_opa(o, LV_OPA_TRANSP, 0); lv_obj_set_style_border_width(o, 0, 0);
+  lv_obj_set_style_pad_all(o, 0, 0); lv_obj_set_style_radius(o, 0, 0);
+  lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+  return o;
+}
 lv_obj_t *card(lv_obj_t *parent, int w) {
   lv_obj_t *c = lv_obj_create(parent);
   lv_obj_set_size(c, w, LV_SIZE_CONTENT);
-  lv_obj_set_style_bg_color(c, LVC(0x0c0c0c), 0); lv_obj_set_style_bg_opa(c, LV_OPA_COVER, 0);
-  lv_obj_set_style_border_color(c, LVC(0x1a1a1a), 0); lv_obj_set_style_border_width(c, 1, 0);
-  lv_obj_set_style_radius(c, 10, 0); lv_obj_set_style_pad_all(c, 8, 0); lv_obj_set_style_pad_row(c, 2, 0);
+  lv_obj_set_style_bg_color(c, LVC(COL_CARD), 0); lv_obj_set_style_bg_opa(c, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_color(c, LVC(COL_LINE), 0); lv_obj_set_style_border_width(c, 1, 0);
+  lv_obj_set_style_radius(c, 14, 0); lv_obj_set_style_pad_all(c, 10, 0); lv_obj_set_style_pad_row(c, 3, 0);
   lv_obj_set_flex_flow(c, LV_FLEX_FLOW_COLUMN);
   lv_obj_clear_flag(c, LV_OBJ_FLAG_SCROLLABLE);
   return c;
 }
 lv_obj_t *thinBar(lv_obj_t *parent, int w, uint32_t col) {
   lv_obj_t *b = lv_bar_create(parent);
-  lv_obj_set_size(b, w, 3);
-  lv_obj_set_style_bg_color(b, LVC(0x1a1a1a), LV_PART_MAIN); lv_obj_set_style_bg_opa(b, LV_OPA_COVER, LV_PART_MAIN);
+  lv_obj_set_size(b, w, 4);
+  lv_obj_set_style_bg_color(b, LVC(0x23262b), LV_PART_MAIN); lv_obj_set_style_bg_opa(b, LV_OPA_COVER, LV_PART_MAIN);
   lv_obj_set_style_bg_color(b, LVC(col), LV_PART_INDICATOR);
   lv_obj_set_style_radius(b, 2, LV_PART_MAIN); lv_obj_set_style_radius(b, 2, LV_PART_INDICATOR);
   lv_bar_set_range(b, 0, 100);
   return b;
 }
-lv_obj_t *slider(lv_obj_t *parent, const char *name, int val, lv_event_cb_t cb) {
+lv_obj_t *section(lv_obj_t *parent, const char *txt) {  // título de sección en versalitas
+  lv_obj_t *l = label(parent, &lv_font_montserrat_12, COL_MUTE, txt);
+  lv_obj_set_style_text_letter_space(l, 2, 0);
+  lv_obj_set_width(l, 220); lv_obj_set_style_pad_top(l, 4, 0);
+  return l;
+}
+lv_obj_t *panelBase(lv_obj_t *scr, int x, int y, lv_flex_flow_t flow) {  // hoja de pantalla completa que se desliza
+  lv_obj_t *p = lv_obj_create(scr);
+  lv_obj_set_size(p, SW, SH); lv_obj_set_pos(p, x, y);
+  lv_obj_set_style_bg_color(p, LVC(COL_BG), 0); lv_obj_set_style_bg_opa(p, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_width(p, 0, 0); lv_obj_set_style_radius(p, 0, 0);
+  lv_obj_set_style_pad_all(p, 10, 0); lv_obj_set_style_pad_row(p, 8, 0); lv_obj_set_style_pad_column(p, 8, 0);
+  lv_obj_set_flex_flow(p, flow);
+  lv_obj_set_scroll_dir(p, LV_DIR_VER); lv_obj_set_scrollbar_mode(p, LV_SCROLLBAR_MODE_OFF);
+  return p;
+}
+lv_obj_t *header(lv_obj_t *parent, const char *title, lv_obj_t **right) {  // título grande + dato chico a la derecha
+  lv_obj_t *h = plain(parent, 220, 32);
+  lv_obj_t *t = label(h, &lv_font_montserrat_24, COL_TXT, title); lv_obj_align(t, LV_ALIGN_LEFT_MID, 2, 0);
+  lv_obj_t *r = label(h, &lv_font_montserrat_12, COL_SUB, ""); lv_obj_align(r, LV_ALIGN_RIGHT_MID, -2, 2);
+  if (right) *right = r;
+  return h;
+}
+void styleSwitch(lv_obj_t *sw) {
+  lv_obj_set_size(sw, 44, 24);
+  lv_obj_set_style_bg_color(sw, LVC(0x2a2d33), LV_PART_MAIN); lv_obj_set_style_bg_opa(sw, LV_OPA_COVER, LV_PART_MAIN);
+  lv_obj_set_style_bg_color(sw, LVC(COL_GOLD), (lv_style_selector_t)LV_PART_INDICATOR | LV_STATE_CHECKED);
+  lv_obj_set_style_bg_opa(sw, LV_OPA_COVER, (lv_style_selector_t)LV_PART_INDICATOR | LV_STATE_CHECKED);
+  lv_obj_set_style_bg_color(sw, LVC(0xeceef1), LV_PART_KNOB);
+  lv_obj_set_style_shadow_width(sw, 0, LV_PART_KNOB);
+  lv_obj_set_ext_click_area(sw, 8);
+}
+// fila "nombre + descripción ........ interruptor"
+lv_obj_t *toggleRow(lv_obj_t *parent, const char *name, const char *desc, bool on, lv_event_cb_t cb, intptr_t idx, lv_obj_t **swOut = nullptr) {
   lv_obj_t *c = card(parent, 220);
-  label(c, &lv_font_montserrat_12, 0x555555, name);
-  lv_obj_t *s = lv_slider_create(c);
-  lv_obj_set_width(s, 190); lv_obj_set_height(s, 4);
-  lv_obj_set_style_pad_row(c, 12, 0); lv_obj_set_style_pad_bottom(c, 12, 0);
-  lv_obj_set_style_bg_color(s, LVC(0x1a1a1a), LV_PART_MAIN);
-  lv_obj_set_style_bg_color(s, LVC(0xF5C418), LV_PART_INDICATOR);
-  lv_obj_set_style_bg_color(s, LVC(0xdddddd), LV_PART_KNOB); lv_obj_set_style_pad_all(s, 5, LV_PART_KNOB);
+  lv_obj_set_flex_flow(c, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(c, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_style_pad_ver(c, 8, 0);
+  lv_obj_t *col = plain(c, 140, LV_SIZE_CONTENT);
+  lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN); lv_obj_set_style_pad_row(col, 1, 0);
+  label(col, &lv_font_montserrat_16, on ? COL_TXT : COL_MUTE, name);
+  lv_obj_t *d = label(col, &lv_font_montserrat_12, on ? COL_SUB : COL_MUTE, desc);
+  lv_label_set_long_mode(d, LV_LABEL_LONG_DOT); lv_obj_set_width(d, 140);
+  lv_obj_t *sw = lv_switch_create(c);
+  styleSwitch(sw);
+  if (on) lv_obj_add_state(sw, LV_STATE_CHECKED);
+  lv_obj_add_event_cb(sw, cb, LV_EVENT_VALUE_CHANGED, (void *)idx);
+  if (swOut) *swOut = sw;
+  return c;
+}
+lv_obj_t *chip(lv_obj_t *parent, const char *txt, int w, lv_event_cb_t cb, intptr_t idx) {
+  lv_obj_t *b = lv_btn_create(parent);
+  lv_obj_set_size(b, w, 34); lv_obj_set_style_radius(b, 17, 0);
+  lv_obj_set_style_bg_color(b, LVC(COL_CARD), 0); lv_obj_set_style_border_color(b, LVC(COL_LINE), 0); lv_obj_set_style_border_width(b, 1, 0);
+  lv_obj_set_style_shadow_width(b, 0, 0);
+  lv_obj_t *l = label(b, &lv_font_montserrat_14, COL_SUB, txt); lv_obj_center(l);
+  lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, (void *)idx);
+  return b;
+}
+void chipActive(lv_obj_t *b, bool on) {
+  lv_obj_set_style_bg_color(b, LVC(on ? COL_GOLD : COL_CARD), 0);
+  lv_obj_set_style_border_color(b, LVC(on ? COL_GOLD : COL_LINE), 0);
+  lv_obj_set_style_text_color(lv_obj_get_child(b, 0), LVC(on ? 0x111111 : COL_SUB), 0);
+}
+// deslizador con ícono, dentro de una tarjeta
+lv_obj_t *sliderRow(lv_obj_t *parent, const char *icon, int val, lv_event_cb_t cb) {
+  lv_obj_t *r = plain(parent, 200, 28);
+  lv_obj_t *ic = label(r, &lv_font_montserrat_16, COL_SUB, icon); lv_obj_align(ic, LV_ALIGN_LEFT_MID, 0, 0);
+  lv_obj_t *s = lv_slider_create(r);
+  lv_obj_set_size(s, 156, 6); lv_obj_align(s, LV_ALIGN_RIGHT_MID, -6, 0);
+  lv_obj_set_style_bg_color(s, LVC(0x23262b), LV_PART_MAIN);
+  lv_obj_set_style_bg_color(s, LVC(COL_GOLD), LV_PART_INDICATOR);
+  lv_obj_set_style_bg_grad_color(s, LVC(0xffe27a), LV_PART_INDICATOR); lv_obj_set_style_bg_grad_dir(s, LV_GRAD_DIR_HOR, LV_PART_INDICATOR);
+  lv_obj_set_style_bg_color(s, LVC(0xf2f3f5), LV_PART_KNOB); lv_obj_set_style_pad_all(s, 6, LV_PART_KNOB);
   lv_obj_set_style_shadow_width(s, 0, LV_PART_KNOB);
-  lv_obj_set_ext_click_area(s, 14);
+  lv_obj_set_ext_click_area(s, 12);
   lv_slider_set_range(s, 0, 100); lv_slider_set_value(s, val, LV_ANIM_OFF);
   lv_obj_add_event_cb(s, cb, LV_EVENT_VALUE_CHANGED, nullptr);
   return s;
 }
-void applyBrightness() { ledcWrite(0, pet.asleep ? 40 : map(constrain(brightness, 5, 100), 0, 100, 0, 1023)); }
+void applyBrightness() { ledcWrite(0, screenOff ? 0 : (pet.asleep ? 40 : map(constrain(brightness, 5, 100), 0, 100, 0, 1023))); }
 void onVol(lv_event_t *e) { volume = lv_slider_get_value(lv_event_get_target(e)); audioSetVolume(volume); prefs.putInt("vol", volume); }
 void onBri(lv_event_t *e) { brightness = lv_slider_get_value(lv_event_get_target(e)); applyBrightness(); prefs.putInt("bri", brightness); }
+
+// conectores que informa el cerebro (lo que se puede prender o apagar en esta charla)
+struct Conn { char id[16]; char n[20]; char d[30]; bool on; };
+Conn ctlConn[10]; int ctlN = 0;
+bool ctlPriv = false, ctlRemember = false; char ctlPerfil[12] = ""; int ctlExp = 0, ctlCharla = 0;
+lv_obj_t *cState;
+bool agendaScroll = false;
+void onConn(lv_event_t *e); void onChip(lv_event_t *e); void onNewChat(lv_event_t *e); void onRemember(lv_event_t *e);
+
+// mosaico de estado: ícono + título chico, valor y detalle
+lv_obj_t *tile(lv_obj_t *parent, const char *icon, const char *title, lv_obj_t **val, lv_obj_t **sub, lv_obj_t **icoOut = nullptr) {
+  lv_obj_t *c = card(parent, 106);
+  lv_obj_t *top = plain(c, 86, 16);
+  lv_obj_t *ic = label(top, &lv_font_montserrat_12, COL_GOLD, icon); lv_obj_align(ic, LV_ALIGN_LEFT_MID, 0, 0);
+  lv_obj_t *t = label(top, &lv_font_montserrat_12, COL_MUTE, title); lv_obj_align(t, LV_ALIGN_LEFT_MID, 18, 0);
+  lv_obj_set_style_text_letter_space(t, 1, 0);
+  *val = label(c, &lv_font_montserrat_16, COL_TXT, "-"); lv_label_set_long_mode(*val, LV_LABEL_LONG_DOT); lv_obj_set_width(*val, 86);
+  *sub = label(c, &lv_font_montserrat_12, COL_SUB, ""); lv_label_set_long_mode(*sub, LV_LABEL_LONG_DOT); lv_obj_set_width(*sub, 86);
+  if (icoOut) *icoOut = ic;
+  return c;
+}
 
 void buildUI() {
   lv_obj_t *scr = lv_scr_act();
@@ -468,165 +580,227 @@ void buildUI() {
   volBar = thinBar(volBox, 90, 0xF5C418); lv_obj_align(volBar, LV_ALIGN_RIGHT_MID, 0, 0);
   lv_obj_add_flag(volBox, LV_OBJ_FLAG_HIDDEN);
 
-  // ---------- panel deslizable
-  pnl = lv_obj_create(scr);
-  lv_obj_set_size(pnl, SW, SH); lv_obj_set_pos(pnl, 0, -SH);
-  lv_obj_set_style_bg_color(pnl, LVC(0x080808), 0); lv_obj_set_style_bg_opa(pnl, LV_OPA_COVER, 0);
-  lv_obj_set_style_border_width(pnl, 0, 0); lv_obj_set_style_radius(pnl, 0, 0);
-  lv_obj_set_style_pad_all(pnl, 10, 0); lv_obj_set_style_pad_row(pnl, 8, 0); lv_obj_set_style_pad_column(pnl, 8, 0);
-  lv_obj_set_flex_flow(pnl, LV_FLEX_FLOW_ROW_WRAP);
-  lv_obj_set_scroll_dir(pnl, LV_DIR_VER); lv_obj_set_scrollbar_mode(pnl, LV_SCROLLBAR_MODE_OFF);
-
-  lv_obj_t *hdr = lv_obj_create(pnl);
-  lv_obj_set_size(hdr, 220, 50); lv_obj_set_style_bg_opa(hdr, LV_OPA_TRANSP, 0); lv_obj_set_style_border_width(hdr, 0, 0);
-  lv_obj_set_style_pad_all(hdr, 0, 0); lv_obj_clear_flag(hdr, LV_OBJ_FLAG_SCROLLABLE);
-  pTime = label(hdr, &lv_font_montserrat_32, 0xe6e6e6, "--:--");
-  pDate = label(hdr, &lv_font_montserrat_12, 0x555555, ""); lv_obj_align(pDate, LV_ALIGN_BOTTOM_LEFT, 2, 0);
+  // ---------- Estado (se abre deslizando desde arriba)
+  pnl = panelBase(scr, 0, -SH, LV_FLEX_FLOW_ROW_WRAP);
+  lv_obj_t *hdr = plain(pnl, 220, 52);
+  pTime = label(hdr, &lv_font_montserrat_32, COL_TXT, "--:--");
+  pDate = label(hdr, &lv_font_montserrat_12, COL_SUB, ""); lv_obj_align(pDate, LV_ALIGN_BOTTOM_LEFT, 2, 0);
   lv_obj_t *dot = lv_obj_create(hdr); lv_obj_set_size(dot, 8, 8); lv_obj_set_style_radius(dot, 4, 0);
-  lv_obj_set_style_bg_color(dot, LVC(0xF5C418), 0); lv_obj_set_style_border_width(dot, 0, 0); lv_obj_align(dot, LV_ALIGN_TOP_RIGHT, -2, 12);
-  lv_obj_t *brand = label(hdr, &lv_font_montserrat_12, 0x888888, "AI Square"); lv_obj_align(brand, LV_ALIGN_TOP_RIGHT, -16, 7);
+  lv_obj_set_style_bg_color(dot, LVC(COL_GOLD), 0); lv_obj_set_style_border_width(dot, 0, 0); lv_obj_align(dot, LV_ALIGN_TOP_RIGHT, -2, 14);
+  lv_obj_t *brand = label(hdr, &lv_font_montserrat_14, COL_SUB, "AI Square"); lv_obj_align(brand, LV_ALIGN_TOP_RIGHT, -16, 8);
 
   lv_obj_t *c;
-  c = card(pnl, 106); label(c, &lv_font_montserrat_12, 0x555555, "WiFi");
-  pWifi = label(c, &lv_font_montserrat_14, 0xdddddd, "-"); lv_label_set_long_mode(pWifi, LV_LABEL_LONG_DOT); lv_obj_set_width(pWifi, 88);
-  pWifiSub = label(c, &lv_font_montserrat_12, 0x666666, "");
-  c = card(pnl, 106); label(c, &lv_font_montserrat_12, 0x555555, "Cerebro IA");
-  pBrain = label(c, &lv_font_montserrat_14, 0xdddddd, "-"); lv_label_set_long_mode(pBrain, LV_LABEL_LONG_DOT); lv_obj_set_width(pBrain, 88);
-  pBrainSub = label(c, &lv_font_montserrat_12, 0x666666, ""); lv_label_set_long_mode(pBrainSub, LV_LABEL_LONG_DOT); lv_obj_set_width(pBrainSub, 88);
-  c = card(pnl, 106); label(c, &lv_font_montserrat_12, 0x555555, "Bateria");
-  pBatt = label(c, &lv_font_montserrat_14, 0xdddddd, "-"); pBattSub = label(c, &lv_font_montserrat_12, 0x666666, "");
-  pBattBar = thinBar(c, 88, 0xdddddd);
-  c = card(pnl, 106); label(c, &lv_font_montserrat_12, 0x555555, "Bluetooth");
-  pBt = label(c, &lv_font_montserrat_14, 0xdddddd, "Apagado"); pBtSub = label(c, &lv_font_montserrat_12, 0x666666, "el agente lo activa");
-  c = card(pnl, 220); label(c, &lv_font_montserrat_12, 0x555555, "Modelo de IA");
+  tile(pnl, LV_SYMBOL_WIFI, "WIFI", &pWifi, &pWifiSub);
+  tile(pnl, LV_SYMBOL_SETTINGS, "CEREBRO", &pBrain, &pBrainSub);
+  c = tile(pnl, LV_SYMBOL_BATTERY_FULL, "BATERIA", &pBatt, &pBattSub, &pBattIcon); pBattBar = thinBar(c, 86, COL_TXT);
+  tile(pnl, LV_SYMBOL_BLUETOOTH, "BLUETOOTH", &pBt, &pBtSub);
+  c = card(pnl, 220); section(c, "MODELO DE IA");
   ddModel = lv_dropdown_create(c);
-  lv_obj_set_width(ddModel, 200);
+  lv_obj_set_width(ddModel, 198);
   lv_dropdown_set_options(ddModel, "-");
-  lv_obj_set_style_bg_color(ddModel, LVC(0x141414), 0); lv_obj_set_style_border_color(ddModel, LVC(0x2a2a2a), 0);
-  lv_obj_set_style_text_color(ddModel, LVC(0xF5C418), 0); lv_obj_set_style_text_font(ddModel, &lv_font_montserrat_14, 0);
-  lv_obj_set_style_radius(ddModel, 8, 0);
+  lv_obj_set_style_bg_color(ddModel, LVC(0x16181c), 0); lv_obj_set_style_border_color(ddModel, LVC(COL_LINE), 0);
+  lv_obj_set_style_text_color(ddModel, LVC(COL_GOLD), 0); lv_obj_set_style_text_font(ddModel, &lv_font_montserrat_14, 0);
+  lv_obj_set_style_radius(ddModel, 10, 0);
   lv_obj_add_event_cb(ddModel, onModel, LV_EVENT_VALUE_CHANGED, nullptr);
   lv_obj_add_event_cb(ddModel, [](lv_event_t *e) {
     lv_obj_t *list = lv_dropdown_get_list(lv_event_get_target(e));
     if (!list) return;
-    lv_obj_set_style_bg_color(list, LVC(0x101010), 0); lv_obj_set_style_border_color(list, LVC(0x2a2a2a), 0);
-    lv_obj_set_style_text_color(list, LVC(0xdddddd), 0); lv_obj_set_style_text_font(list, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_bg_color(list, LVC(0xF5C418), LV_PART_SELECTED | LV_STATE_CHECKED);
+    lv_obj_set_style_bg_color(list, LVC(0x101114), 0); lv_obj_set_style_border_color(list, LVC(COL_LINE), 0);
+    lv_obj_set_style_text_color(list, LVC(COL_TXT), 0); lv_obj_set_style_text_font(list, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_bg_color(list, LVC(COL_GOLD), LV_PART_SELECTED | LV_STATE_CHECKED);
     lv_obj_set_style_text_color(list, LVC(0x080808), LV_PART_SELECTED | LV_STATE_CHECKED);
   }, LV_EVENT_READY, nullptr);
-  sVol = slider(pnl, "Volumen", volume, onVol);
-  sBri = slider(pnl, "Brillo", brightness, onBri);
+  c = card(pnl, 220); lv_obj_set_style_pad_row(c, 6, 0);
+  sVol = sliderRow(c, LV_SYMBOL_VOLUME_MAX, volume, onVol);
+  sBri = sliderRow(c, LV_SYMBOL_EYE_OPEN, brightness, onBri);
   lv_obj_t *bs = lv_btn_create(pnl);
-  lv_obj_set_size(bs, 220, 40); lv_obj_set_style_radius(bs, 10, 0);
-  lv_obj_set_style_bg_color(bs, LVC(0x141414), 0); lv_obj_set_style_border_color(bs, LVC(0x2a2a2a), 0); lv_obj_set_style_border_width(bs, 1, 0);
+  lv_obj_set_size(bs, 220, 40); lv_obj_set_style_radius(bs, 14, 0);
+  lv_obj_set_style_bg_color(bs, LVC(COL_CARD), 0); lv_obj_set_style_border_color(bs, LVC(COL_LINE), 0); lv_obj_set_style_border_width(bs, 1, 0);
   lv_obj_set_style_shadow_width(bs, 0, 0);
-  lv_obj_t *bl = label(bs, &lv_font_montserrat_14, 0xdddddd, LV_SYMBOL_POWER "  Suspender"); lv_obj_center(bl);
+  lv_obj_t *bl = label(bs, &lv_font_montserrat_14, COL_RED, LV_SYMBOL_POWER "  Suspender"); lv_obj_center(bl);
   lv_obj_add_event_cb(bs, [](lv_event_t *) { suspendWanted = true; }, LV_EVENT_CLICKED, nullptr);
-  pFoot = label(pnl, &lv_font_montserrat_12, 0x444444, ""); lv_obj_set_width(pFoot, 220);
+  pFoot = label(pnl, &lv_font_montserrat_12, COL_MUTE, ""); lv_obj_set_width(pFoot, 220);
   lv_obj_set_style_text_align(pFoot, LV_TEXT_ALIGN_CENTER, 0);
   lv_obj_add_flag(pnl, LV_OBJ_FLAG_HIDDEN);
 
-  // ---------- avisos (se abre deslizando a la derecha): tarjetas mudas de mail, Granola, Cursor
-  iPnl = lv_obj_create(scr);
-  lv_obj_set_size(iPnl, SW, SH); lv_obj_set_pos(iPnl, -SW, 0);
-  lv_obj_set_style_bg_color(iPnl, LVC(0x080808), 0); lv_obj_set_style_bg_opa(iPnl, LV_OPA_COVER, 0);
-  lv_obj_set_style_border_width(iPnl, 0, 0); lv_obj_set_style_radius(iPnl, 0, 0);
-  lv_obj_set_style_pad_all(iPnl, 10, 0); lv_obj_set_style_pad_row(iPnl, 8, 0);
-  lv_obj_set_flex_flow(iPnl, LV_FLEX_FLOW_COLUMN);
-  lv_obj_set_scroll_dir(iPnl, LV_DIR_VER); lv_obj_set_scrollbar_mode(iPnl, LV_SCROLLBAR_MODE_OFF);
-  lv_obj_t *ih = lv_obj_create(iPnl);
-  lv_obj_set_size(ih, 220, 30); lv_obj_set_style_bg_opa(ih, LV_OPA_TRANSP, 0); lv_obj_set_style_border_width(ih, 0, 0);
-  lv_obj_set_style_pad_all(ih, 0, 0); lv_obj_clear_flag(ih, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_t *it = label(ih, &lv_font_montserrat_20, 0xe6e6e6, "Avisos"); lv_obj_align(it, LV_ALIGN_LEFT_MID, 0, 0);
-  iCount = label(ih, &lv_font_montserrat_12, 0x666666, ""); lv_obj_align(iCount, LV_ALIGN_RIGHT_MID, 0, 0);
-  iList = lv_obj_create(iPnl);
-  lv_obj_set_size(iList, 220, LV_SIZE_CONTENT); lv_obj_set_style_bg_opa(iList, LV_OPA_TRANSP, 0); lv_obj_set_style_border_width(iList, 0, 0);
-  lv_obj_set_style_pad_all(iList, 0, 0); lv_obj_set_style_pad_row(iList, 8, 0);
-  lv_obj_set_flex_flow(iList, LV_FLEX_FLOW_COLUMN); lv_obj_clear_flag(iList, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_t *ihint = label(iPnl, &lv_font_montserrat_12, 0x444444, "Toca o desliza a la izquierda para cerrar");
-  lv_obj_set_width(ihint, 220); lv_obj_set_style_text_align(ihint, LV_TEXT_ALIGN_CENTER, 0);
+  // ---------- Hoy: agenda del día y avisos (se abre deslizando a la derecha)
+  iPnl = panelBase(scr, -SW, 0, LV_FLEX_FLOW_COLUMN);
+  header(iPnl, "Hoy", &iDate);
+  iAgenda = plain(iPnl, 220, LV_SIZE_CONTENT);
+  lv_obj_set_flex_flow(iAgenda, LV_FLEX_FLOW_COLUMN); lv_obj_set_style_pad_row(iAgenda, 6, 0);
+  iAvLbl = section(iPnl, "AVISOS"); lv_obj_add_flag(iAvLbl, LV_OBJ_FLAG_HIDDEN);
+  iList = plain(iPnl, 220, LV_SIZE_CONTENT);
+  lv_obj_set_flex_flow(iList, LV_FLEX_FLOW_COLUMN); lv_obj_set_style_pad_row(iList, 6, 0);
+  lv_obj_t *ihint = label(iPnl, &lv_font_montserrat_12, 0x3c4048, "Desliza a la izquierda para cerrar");
+  lv_obj_set_width(ihint, 220); lv_obj_set_style_text_align(ihint, LV_TEXT_ALIGN_CENTER, 0); lv_obj_set_style_pad_top(ihint, 4, 0);
   lv_obj_add_flag(iPnl, LV_OBJ_FLAG_HIDDEN);
 
-  // ---------- hoja de uso de IA (se abre deslizando de abajo hacia arriba)
-  uPnl = lv_obj_create(scr);
-  lv_obj_set_size(uPnl, SW, SH); lv_obj_set_pos(uPnl, 0, SH);
-  lv_obj_set_style_bg_color(uPnl, LVC(0x080808), 0); lv_obj_set_style_bg_opa(uPnl, LV_OPA_COVER, 0);
-  lv_obj_set_style_border_width(uPnl, 0, 0); lv_obj_set_style_radius(uPnl, 0, 0);
-  lv_obj_set_style_pad_all(uPnl, 10, 0); lv_obj_set_style_pad_row(uPnl, 8, 0);
-  lv_obj_set_flex_flow(uPnl, LV_FLEX_FLOW_COLUMN);
-  lv_obj_set_scroll_dir(uPnl, LV_DIR_VER); lv_obj_set_scrollbar_mode(uPnl, LV_SCROLLBAR_MODE_OFF);
-  lv_obj_t *hd = lv_obj_create(uPnl);
-  lv_obj_set_size(hd, 220, 30); lv_obj_set_style_bg_opa(hd, LV_OPA_TRANSP, 0); lv_obj_set_style_border_width(hd, 0, 0);
-  lv_obj_set_style_pad_all(hd, 0, 0); lv_obj_clear_flag(hd, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_t *ht = label(hd, &lv_font_montserrat_20, 0xe6e6e6, "Uso de IA"); lv_obj_align(ht, LV_ALIGN_LEFT_MID, 0, 0);
-  lv_obj_t *hdot = lv_obj_create(hd); lv_obj_set_size(hdot, 8, 8); lv_obj_set_style_radius(hdot, 4, 0);
-  lv_obj_set_style_bg_color(hdot, LVC(0xF5C418), 0); lv_obj_set_style_border_width(hdot, 0, 0); lv_obj_align(hdot, LV_ALIGN_RIGHT_MID, -2, 0);
-
-  lv_obj_t *c1 = card(uPnl, 220);
-  label(c1, &lv_font_montserrat_12, 0x555555, "Claude Code - esta Mac");
-  uBlock = label(c1, &lv_font_montserrat_32, 0xF5C418, "-");
-  uBlockSub = label(c1, &lv_font_montserrat_12, 0x888888, "tokens en el bloque de 5 h");
-  uHoy = label(c1, &lv_font_montserrat_12, 0xdddddd, "");
-  uSem = label(c1, &lv_font_montserrat_12, 0xdddddd, "");
-
-  lv_obj_t *c2 = card(uPnl, 220);
-  uApiTitle = label(c2, &lv_font_montserrat_12, 0x555555, "Cerebro IA");
-  uReq = label(c2, &lv_font_montserrat_12, 0x888888, "Pedidos por minuto"); uReqBar = thinBar(c2, 198, 0xF5C418);
-  uTok = label(c2, &lv_font_montserrat_12, 0x888888, "Tokens por minuto"); uTokBar = thinBar(c2, 198, 0xdddddd);
-  uApiHoy = label(c2, &lv_font_montserrat_12, 0xdddddd, "");
-
-  lv_obj_t *c3 = card(uPnl, 220);
-  label(c3, &lv_font_montserrat_12, 0x555555, "Grok");
-  uGrok = label(c3, &lv_font_montserrat_14, 0xdddddd, "-"); lv_label_set_long_mode(uGrok, LV_LABEL_LONG_WRAP); lv_obj_set_width(uGrok, 200);
-
-  lv_obj_t *nt = label(uPnl, &lv_font_montserrat_12, 0x444444, "Los limites de los planes claude.ai y SuperGrok no se publican por API.");
-  lv_obj_set_width(nt, 220); lv_label_set_long_mode(nt, LV_LABEL_LONG_WRAP);
-  lv_obj_add_flag(uPnl, LV_OBJ_FLAG_HIDDEN);
+  // ---------- Control: conectores, modo y charla (se abre deslizando desde abajo)
+  cPnl = panelBase(scr, 0, SH, LV_FLEX_FLOW_COLUMN);
+  header(cPnl, "Control", &cState);
+  section(cPnl, "CONECTORES");
+  cRows = plain(cPnl, 220, LV_SIZE_CONTENT);
+  lv_obj_set_flex_flow(cRows, LV_FLEX_FLOW_COLUMN); lv_obj_set_style_pad_row(cRows, 6, 0);
+  { lv_obj_t *w = card(cRows, 220); label(w, &lv_font_montserrat_14, COL_SUB, "Cargando..."); }
+  section(cPnl, "MODO");
+  lv_obj_t *chips = plain(cPnl, 220, 34);
+  lv_obj_set_flex_flow(chips, LV_FLEX_FLOW_ROW); lv_obj_set_style_pad_column(chips, 6, 0);
+  cChip[0] = chip(chips, "Todo", 62, onChip, 0); cChip[1] = chip(chips, "Foco", 62, onChip, 1); cChip[2] = chip(chips, "Privado", 84, onChip, 2);
+  lv_obj_t *nb = lv_btn_create(cPnl);
+  lv_obj_set_size(nb, 220, 40); lv_obj_set_style_radius(nb, 14, 0);
+  lv_obj_set_style_bg_color(nb, LVC(COL_GOLD), 0); lv_obj_set_style_bg_grad_color(nb, LVC(0xd9a90f), 0); lv_obj_set_style_bg_grad_dir(nb, LV_GRAD_DIR_VER, 0);
+  lv_obj_set_style_shadow_width(nb, 0, 0);
+  lv_obj_t *nl = label(nb, &lv_font_montserrat_16, 0x111111, LV_SYMBOL_REFRESH "  Nueva charla"); lv_obj_center(nl);
+  lv_obj_add_event_cb(nb, onNewChat, LV_EVENT_CLICKED, nullptr);
+  toggleRow(cPnl, "Dejar fijo", "lo apagado sigue apagado", ctlRemember, onRemember, 0, &cRemember);
+  cFoot = label(cPnl, &lv_font_montserrat_12, COL_MUTE, ""); lv_obj_set_width(cFoot, 220);
+  lv_obj_set_style_text_align(cFoot, LV_TEXT_ALIGN_CENTER, 0); lv_label_set_long_mode(cFoot, LV_LABEL_LONG_WRAP);
+  lv_obj_add_flag(cPnl, LV_OBJ_FLAG_HIDDEN);
 }
 
-String human(long n) {
-  if (n >= 1000000) return String(n / 1e6, 2) + "M";
-  if (n >= 1000) return String(n / 1e3, 1) + "k";
-  return String(n);
-}
 static void animUY(void *obj, int32_t v) { lv_obj_set_y((lv_obj_t *)obj, v); }
-static void animUDone(lv_anim_t *a) { if (!usageOpen) lv_obj_add_flag(uPnl, LV_OBJ_FLAG_HIDDEN); }
-void setUsage(bool open) {
-  if (open == usageOpen) return;
-  usageOpen = open;
-  if (open) { usageWanted = true; lv_obj_clear_flag(uPnl, LV_OBJ_FLAG_HIDDEN); lv_obj_scroll_to_y(uPnl, 0, LV_ANIM_OFF); }
+static void animUDone(lv_anim_t *a) { if (!ctlOpen) lv_obj_add_flag(cPnl, LV_OBJ_FLAG_HIDDEN); }
+void setControl(bool open) {
+  if (open == ctlOpen) return;
+  ctlOpen = open;
+  if (open) { ctlWanted = true; lv_obj_clear_flag(cPnl, LV_OBJ_FLAG_HIDDEN); lv_obj_scroll_to_y(cPnl, 0, LV_ANIM_OFF); }
   lv_anim_t a; lv_anim_init(&a);
-  lv_anim_set_var(&a, uPnl); lv_anim_set_exec_cb(&a, animUY);
-  lv_anim_set_values(&a, lv_obj_get_y(uPnl), open ? 0 : SH);
+  lv_anim_set_var(&a, cPnl); lv_anim_set_exec_cb(&a, animUY);
+  lv_anim_set_values(&a, lv_obj_get_y(cPnl), open ? 0 : SH);
   lv_anim_set_time(&a, 280); lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
   lv_anim_set_ready_cb(&a, animUDone);
   lv_anim_start(&a);
   lastInteraction = millis();
 }
-void updateUsage() {
-  if (!usageNew) return;
-  usageNew = false;
-  JsonDocument d;
-  if (deserializeJson(d, usageJson)) return;
-  JsonObject cc = d["claude_code"];
-  lv_label_set_text(uBlock, human(cc["bloque_tokens"] | 0L).c_str());
-  String sub = String("tokens en el bloque de 5 h");
-  if (!cc["bloque_reinicia"].isNull()) sub += String(" - reinicia ") + (const char *)cc["bloque_reinicia"];
-  else sub = "sin bloque activo de 5 h";
-  lv_label_set_text(uBlockSub, sub.c_str());
-  lv_label_set_text(uHoy, (String("Hoy  ") + human(cc["hoy_tokens"] | 0L) + "  -  " + String((int)(cc["hoy_mensajes"] | 0)) + " msj").c_str());
-  lv_label_set_text(uSem, (String("7 dias  ") + human(cc["semana_tokens"] | 0L) + "  -  " + String((int)(cc["semana_mensajes"] | 0)) + " msj").c_str());
-  JsonObject br = d["cerebro"];
-  lv_label_set_text(uApiTitle, (String("Cerebro IA - ") + (const char *)(br["modelo"] | "-")).c_str());
-  long lr = String((const char *)(br["limit-requests"] | "0")).toInt(), rr = String((const char *)(br["remaining-requests"] | "0")).toInt();
-  long lt = String((const char *)(br["limit-tokens"] | "0")).toInt(), rt = String((const char *)(br["remaining-tokens"] | "0")).toInt();
-  if (lr > 0) { lv_label_set_text(uReq, (String("Pedidos/min  ") + human(rr) + " / " + human(lr)).c_str()); lv_bar_set_value(uReqBar, (int)(100 * rr / lr), LV_ANIM_ON); }
-  else lv_label_set_text(uReq, "Pedidos/min  (se ve tras la primera consulta)");
-  if (lt > 0) { lv_label_set_text(uTok, (String("Tokens/min  ") + human(rt) + " / " + human(lt)).c_str()); lv_bar_set_value(uTokBar, (int)(100 * rt / lt), LV_ANIM_ON); }
-  else lv_label_set_text(uTok, "Tokens/min  -");
-  lv_label_set_text(uApiHoy, (String("Hoy  ") + human(br["tokens_hoy"] | 0L) + " tok  -  " + String((int)(br["pedidos_hoy"] | 0)) + " pedidos").c_str());
-  lv_label_set_text(uGrok, fold(String((const char *)(d["grok"]["estado"] | "-"))).c_str());
+void ctlPost(const String &body) {
+  portENTER_CRITICAL(&mux);
+  if (ctlOutN < 4) ctlOut[ctlOutN++] = body;
+  portEXIT_CRITICAL(&mux);
+  lastInteraction = millis();
 }
+void onConn(lv_event_t *e) {
+  int i = (int)(intptr_t)lv_event_get_user_data(e);
+  if (i < 0 || i >= ctlN) return;
+  bool on = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
+  ctlConn[i].on = on;
+  JsonDocument q; q["set"] = (const char *)ctlConn[i].id; q["on"] = on;
+  if (!on && ctlRemember) q["fijo"] = true;
+  String b; serializeJson(q, b); ctlPost(b);
+}
+void onChip(lv_event_t *e) {
+  static const char *names[] = {"todo", "foco", "privado"};
+  int i = (int)(intptr_t)lv_event_get_user_data(e);
+  JsonDocument q;
+  if (i == 2) q["privado"] = !ctlPriv; else q["perfil"] = names[i];
+  String b; serializeJson(q, b); ctlPost(b);
+}
+void onNewChat(lv_event_t *) { ctlPost("{\"accion\":\"nueva\"}"); lv_label_set_text(cFoot, "Charla nueva: contexto limpio y conectores como al inicio."); }
+void onRemember(lv_event_t *e) { ctlRemember = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED); prefs.putBool("ctlfix", ctlRemember); }
+
+void updateControl() {
+  if (!ctlNew || tpDown) return;
+  ctlNew = false;
+  lv_obj_clean(cRows);
+  JsonDocument d;
+  if (!ctlJson.length() || deserializeJson(d, ctlJson)) {
+    ctlN = 0;
+    lv_obj_t *w = card(cRows, 220); label(w, &lv_font_montserrat_16, COL_TXT, "Sin conexion"); label(w, &lv_font_montserrat_12, COL_SUB, "Revisa el cerebro (bridge o worker).");
+    lv_label_set_text(cFoot, ""); lv_label_set_text(cState, "");
+    return;
+  }
+  ctlN = 0;
+  for (JsonObject o : d["conectores"].as<JsonArray>()) {
+    if (ctlN >= 10) break;
+    Conn &k = ctlConn[ctlN];
+    strlcpy(k.id, o["id"] | "", sizeof k.id);
+    strlcpy(k.n, fold(String((const char *)(o["n"] | ""))).c_str(), sizeof k.n);
+    strlcpy(k.d, fold(String((const char *)(o["d"] | ""))).c_str(), sizeof k.d);
+    k.on = o["on"] | true;
+    toggleRow(cRows, k.n, k.d, k.on, onConn, ctlN);
+    ctlN++;
+  }
+  ctlPriv = d["privado"] | false;
+  strlcpy(ctlPerfil, d["perfil"] | "", sizeof ctlPerfil);
+  ctlExp = d["expira_min"] | 0; ctlCharla = d["charla"] | 0;
+  bool anyOff = false; for (int i = 0; i < ctlN; i++) anyOff |= !ctlConn[i].on;
+  lv_obj_set_style_opa(cRows, ctlPriv ? LV_OPA_40 : LV_OPA_COVER, 0);
+  chipActive(cChip[0], !ctlPriv && !anyOff && !ctlPerfil[0]);
+  chipActive(cChip[1], !ctlPriv && !strcmp(ctlPerfil, "foco"));
+  chipActive(cChip[2], ctlPriv);
+  lv_label_set_text(cState, ctlPriv ? "PRIVADO" : (anyOff ? (ctlExp ? "TEMPORAL" : "FIJO") : ""));
+  lv_obj_set_style_text_color(cState, LVC(ctlPriv ? COL_GOLD : COL_SUB), 0);
+  char b[96];
+  if (ctlPriv) snprintf(b, sizeof b, "Modo privado: solo conversa, sin herramientas.");
+  else if (ctlExp) snprintf(b, sizeof b, "Charla: %d turnos. Vuelve a lo normal en %d min sin uso.", ctlCharla, ctlExp);
+  else snprintf(b, sizeof b, "Charla: %d turnos.", ctlCharla);
+  lv_label_set_text(cFoot, b);
+}
+
+// ---------------------------------------------------------------- Hoy: agenda del día
+static int hmMin(const char *s) { return (s && strlen(s) >= 5) ? ((s[0] - '0') * 10 + (s[1] - '0')) * 60 + (s[3] - '0') * 10 + (s[4] - '0') : -1; }
+static void stateCard(const char *title, const char *sub) {
+  lv_obj_t *w = card(iAgenda, 220);
+  label(w, &lv_font_montserrat_16, COL_TXT, title);
+  if (sub && *sub) { lv_obj_t *l = label(w, &lv_font_montserrat_12, COL_SUB, sub); lv_obj_set_width(l, 198); lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP); }
+}
+void rebuildAgenda() {
+  lv_obj_clean(iAgenda);
+  struct tm t; int nowMin = -1;
+  if (timeOk && getLocalTime(&t, 0)) {
+    nowMin = t.tm_hour * 60 + t.tm_min;
+    static const char *dias[] = {"dom", "lun", "mar", "mie", "jue", "vie", "sab"};
+    static const char *mes[] = {"ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"};
+    char b[32]; snprintf(b, sizeof b, "%s %d %s", dias[t.tm_wday], t.tm_mday, mes[t.tm_mon]); lv_label_set_text(iDate, b);
+  }
+  JsonDocument d;
+  if (!agendaJson.length()) { stateCard("Cargando agenda...", ""); return; }
+  if (deserializeJson(d, agendaJson)) { stateCard("No pude leer la agenda", ""); return; }
+  const char *estado = d["estado"] | "ok";
+  if (!strcmp(estado, "sin_conexion")) { stateCard("Calendario sin conectar", "Autoriza Google Calendar en Composio para ver tu dia aqui."); return; }
+  if (!strcmp(estado, "sin_composio")) { stateCard("Falta Composio", "Conecta tus apps para ver la agenda."); return; }
+  if (strcmp(estado, "ok")) { stateCard("No pude leer el calendario", fold(String((const char *)(d["msg"] | ""))).c_str()); return; }
+  JsonArray ev = d["eventos"].as<JsonArray>();
+  if (ev.size() == 0) { stateCard("Sin eventos hoy", "Tu dia esta libre."); return; }
+  bool nextDone = false; lv_obj_t *focus = nullptr;
+  for (JsonObject e : ev) {
+    String title = fold(String((const char *)(e["t"] | "")));
+    if (title.length() > 46) title = title.substring(0, 44) + "...";
+    String place = fold(String((const char *)(e["l"] | "")));
+    if (e["dia"] | false) {  // todo el día: tira finita arriba
+      lv_obj_t *c = card(iAgenda, 220); lv_obj_set_flex_flow(c, LV_FLEX_FLOW_ROW); lv_obj_set_style_pad_ver(c, 7, 0); lv_obj_set_style_pad_column(c, 8, 0);
+      lv_obj_set_flex_align(c, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+      label(c, &lv_font_montserrat_12, COL_GOLD, "TODO EL DIA");
+      lv_obj_t *l = label(c, &lv_font_montserrat_14, COL_TXT, title.c_str()); lv_obj_set_width(l, 110); lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+      continue;
+    }
+    const char *h = e["h"] | "", *f = e["f"] | "";
+    int s0 = hmMin(h), e0 = hmMin(f); if (e0 < 0) e0 = s0 + 30;
+    bool past = nowMin >= 0 && nowMin >= e0, cur = nowMin >= 0 && nowMin >= s0 && nowMin < e0;
+    bool nxt = !past && !cur && nowMin >= 0 && !nextDone;
+    if (cur || nxt) nextDone = true;
+    uint32_t bar = cur ? COL_GOLD : (nxt ? COL_TXT : (past ? 0x23262b : 0x3a3e46));
+    lv_obj_t *c = card(iAgenda, 220);
+    lv_obj_set_style_radius(c, 12, 0);
+    lv_obj_set_style_border_side(c, LV_BORDER_SIDE_LEFT, 0); lv_obj_set_style_border_width(c, 3, 0); lv_obj_set_style_border_color(c, LVC(bar), 0);
+    lv_obj_set_style_pad_ver(c, 8, 0);
+    lv_obj_t *top = plain(c, 196, 16);
+    String when = String(h) + (strlen(f) ? String(" - ") + f : String(""));
+    lv_obj_t *tl = label(top, &lv_font_montserrat_14, cur ? COL_GOLD : (past ? COL_MUTE : COL_SUB), when.c_str()); lv_obj_align(tl, LV_ALIGN_LEFT_MID, 0, 0);
+    if (cur || nxt) {
+      String tag = cur ? String("AHORA") : (s0 - nowMin < 60 ? String("en ") + (s0 - nowMin) + " min" : String("en ") + (s0 - nowMin) / 60 + " h " + (s0 - nowMin) % 60);
+      lv_obj_t *g2 = label(top, &lv_font_montserrat_12, cur ? COL_GOLD : COL_TXT, tag.c_str()); lv_obj_align(g2, LV_ALIGN_RIGHT_MID, 0, 0);
+    }
+    lv_obj_t *tt = label(c, &lv_font_montserrat_16, past ? COL_MUTE : COL_TXT, title.c_str()); lv_obj_set_width(tt, 196); lv_label_set_long_mode(tt, LV_LABEL_LONG_WRAP);
+    if (place.length()) { lv_obj_t *pl = label(c, &lv_font_montserrat_12, past ? COL_MUTE : COL_SUB, place.c_str()); lv_obj_set_width(pl, 196); lv_label_set_long_mode(pl, LV_LABEL_LONG_DOT); }
+    if (!focus && (cur || nxt)) focus = c;
+  }
+  if (agendaScroll) {  // al abrir, que lo actual o lo que sigue quede arriba
+    agendaScroll = false;
+    lv_obj_update_layout(iPnl);
+    if (focus) lv_obj_scroll_to_y(iPnl, max(0, (int)lv_obj_get_y(focus) - 46), LV_ANIM_OFF);
+  }
+}
+void updateAgenda() { if (agendaNew) { agendaNew = false; rebuildAgenda(); } }
 
 static void animY(void *obj, int32_t v) { lv_obj_set_y((lv_obj_t *)obj, v); }
 static void animDone(lv_anim_t *a) { if (!panelOpen) lv_obj_add_flag(pnl, LV_OBJ_FLAG_HIDDEN); }
@@ -663,13 +837,20 @@ void updatePanel() {
     lv_label_set_text(pWifi, fold(WiFi.SSID()).c_str());
     snprintf(b, sizeof b, "%d dBm", WiFi.RSSI()); lv_label_set_text(pWifiSub, b);
   } else { lv_label_set_text(pWifi, portalOn ? "Config" : "Sin red"); lv_label_set_text(pWifiSub, portalOn ? "AI-Square-Setup" : "buscando"); }
-  lv_label_set_text(pBrain, bridgeOk ? fold(brainModel).c_str() : "Desconectado");
+  lv_label_set_text(pBrain, bridgeOk ? fold(brainModel).c_str() : "Sin cerebro");
   lv_label_set_text(pBrainSub, bridgeOk ? fold(brainInfo).c_str() : "prende el bridge");
-  lv_obj_set_style_text_color(pBrain, LVC(bridgeOk ? 0xF5C418 : 0x888888), 0);
-  if (batteryPct >= 0) { snprintf(b, sizeof b, "%d%%", batteryPct); lv_label_set_text(pBatt, b); lv_bar_set_value(pBattBar, batteryPct, LV_ANIM_OFF); }
+  lv_obj_set_style_text_color(pBrain, LVC(bridgeOk ? COL_GOLD : COL_SUB), 0);
+  lv_obj_set_style_text_color(pWifi, LVC(wifiOk ? COL_TXT : COL_SUB), 0);
+  if (batteryPct >= 0) {
+    snprintf(b, sizeof b, "%d%%", batteryPct); lv_label_set_text(pBatt, b); lv_bar_set_value(pBattBar, batteryPct, LV_ANIM_OFF);
+    uint32_t bc = charging ? COL_GREEN : (batteryPct < 20 ? COL_RED : COL_TXT);
+    lv_obj_set_style_bg_color(pBattBar, LVC(bc), LV_PART_INDICATOR);
+    lv_label_set_text(pBattIcon, charging ? LV_SYMBOL_CHARGE : (batteryPct > 80 ? LV_SYMBOL_BATTERY_FULL : batteryPct > 55 ? LV_SYMBOL_BATTERY_3 : batteryPct > 30 ? LV_SYMBOL_BATTERY_2 : batteryPct > 10 ? LV_SYMBOL_BATTERY_1 : LV_SYMBOL_BATTERY_EMPTY));
+    lv_obj_set_style_text_color(pBattIcon, LVC(bc), 0);
+  }
   lv_label_set_text(pBattSub, charging ? "Cargando" : "En uso");
-  lv_label_set_text(pBt, bleOn ? "Activo" : "Apagado"); lv_obj_set_style_text_color(pBt, LVC(bleOn ? 0xF5C418 : 0xdddddd), 0);
-  lv_label_set_text(pBtSub, bleOn ? "visible: AI Square" : "el agente lo activa");
+  lv_label_set_text(pBt, bleOn ? "Activo" : "Apagado"); lv_obj_set_style_text_color(pBt, LVC(bleOn ? COL_GOLD : COL_SUB), 0);
+  lv_label_set_text(pBtSub, bleOn ? "visible" : "el agente lo activa");
   snprintf(b, sizeof b, "fw %s  -  %s", FW_VERSION, wifiOk ? WiFi.localIP().toString().c_str() : "sin IP"); lv_label_set_text(pFoot, b);
 }
 
@@ -941,6 +1122,7 @@ void netTask(void *) {
       wifiOk = true;
       Serial.printf("WiFi OK: %s  IP %s\n", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str());
       stopPortal();
+      WiFi.setSleep(WIFI_PS_MAX_MODEM);  // la radio duerme entre balizas: la mayor parte del ahorro en reposo
       configTzTime("<-03>3", "pool.ntp.org", "time.google.com");
       mdnsUp = MDNS.begin("ai-square");
       lastInfo = 0;
@@ -956,10 +1138,24 @@ void netTask(void *) {
       else fail("No pude hablar con mi cerebro.");
       thinkingNow = false;
       lastPoll = millis();
-    } else if (usageWanted) {
-      usageWanted = false;
+    } else if (ctlOutN > 0 || ctlWanted) {
+      String body = ""; bool post = false;
+      portENTER_CRITICAL(&mux);
+      if (ctlOutN > 0) { body = ctlOut[0]; for (int i = 1; i < ctlOutN; i++) ctlOut[i - 1] = ctlOut[i]; ctlOutN--; post = true; }
+      else ctlWanted = false;
+      portEXIT_CRITICAL(&mux);
       HTTPClient http;
-      if (beginBridge(http, "/usage", 20000) && http.GET() == 200) { usageJson = http.getString(); usageNew = true; }
+      if (beginBridge(http, "/control", 8000)) {
+        http.addHeader("Content-Type", "application/json");
+        int code = post ? http.POST(body) : http.GET();
+        ctlJson = code == 200 ? http.getString() : String("");
+        ctlNew = true;
+      }
+      http.end();
+    } else if (agendaWanted) {
+      agendaWanted = false;
+      HTTPClient http;
+      if (beginBridge(http, "/agenda", 25000) && http.GET() == 200) { agendaJson = http.getString(); agendaNew = true; }
       http.end();
     } else if (modelChange) {
       modelChange = false;
@@ -967,7 +1163,7 @@ void netTask(void *) {
       JsonDocument d;
       if (bridgeCall("POST", "/config", (const uint8_t *)body.c_str(), body.length(), "application/json", "", d, 8000)) brainModel = d["modelo"] | brainModel;
       lastInfo = millis();
-    } else if ((lastInfo == 0 || millis() - lastInfo > 60000) && !listenHeld) {
+    } else if ((lastInfo == 0 || millis() - lastInfo > infoMs) && !listenHeld) {
       lastInfo = millis();
       JsonDocument d;
       if (bridgeCall("GET", "/", nullptr, 0, nullptr, "", d, 5000)) {
@@ -978,7 +1174,7 @@ void netTask(void *) {
         int tools = d["herramientas_composio"] | 0;
         brainInfo = String((d["voz"] | false) ? "voz ok" : "sin voz") + (tools ? " - " + String(tools) + " apps" : "");
       }
-    } else if (millis() - lastPoll > 15000 && !listenHeld) {
+    } else if (millis() - lastPoll > pollMs && !listenHeld) {
       lastPoll = millis();
       JsonDocument d;
       if (bridgeCall("GET", "/poll", nullptr, 0, nullptr, "", d, 30000)) deliver(d, true);
@@ -995,7 +1191,21 @@ void askBrain(const char *event, const String &text) {
 }
 
 // ---------------------------------------------------------------- interacciones
-void wake() { if (pet.asleep) { pet.asleep = false; react(E_SURPRISED, 1200); applyBrightness(); } wakeUntil = millis() + 90000; lastInteraction = millis(); }
+// energía: cuánto trabaja la placa según el uso. Activa = todo a pleno; reposo = menos cuadros, CPU y sensor más lentos;
+// tenue = pantalla en 4 %; apagada = sin pantalla (se despierta con toque, botón o sacudida)
+void applyPower(Pw p) {
+  if (p == pw) return;
+  pw = p;
+  screenOff = (p == PW_OFF);
+  switch (p) {
+    case PW_ACTIVE: frameMs = 33;  imuMs = 10; pollMs = 15000; infoMs = 60000;  setCpuFrequencyMhz(240); break;
+    case PW_IDLE:   frameMs = 66;  imuMs = 20; pollMs = 30000; infoMs = 120000; setCpuFrequencyMhz(160); break;
+    case PW_DIM:    frameMs = 125; imuMs = 40; pollMs = 60000; infoMs = 300000; setCpuFrequencyMhz(80);  break;
+    case PW_OFF:    frameMs = 250; imuMs = 50; pollMs = 90000; infoMs = 300000; setCpuFrequencyMhz(80);  break;
+  }
+  applyBrightness();
+}
+void wake() { lastInteraction = millis(); if (pet.asleep) { pet.asleep = false; react(E_SURPRISED, 1200); } applyPower(PW_ACTIVE); applyBrightness(); wakeUntil = millis() + 90000; }
 static void animIX(void *obj, int32_t v) { lv_obj_set_x((lv_obj_t *)obj, v); }
 static void animIDone(lv_anim_t *a) { if (!infoOpen) lv_obj_add_flag(iPnl, LV_OBJ_FLAG_HIDDEN); }
 int infoShown = -1;
@@ -1004,30 +1214,28 @@ void rebuildInfo() {
   portENTER_CRITICAL(&mux); n = infoN; for (int i = 0; i < n && i < 6; i++) snap[i] = infoQ[i]; portEXIT_CRITICAL(&mux);
   infoShown = n;
   lv_obj_clean(iList);
-  lv_label_set_text(iCount, n ? (String(n) + (n == 1 ? " aviso" : " avisos")).c_str() : "");
-  if (!n) { label(iList, &lv_font_montserrat_14, 0x666666, "Sin avisos por ahora."); return; }
+  if (n) { lv_label_set_text(iAvLbl, (String("AVISOS  ") + n).c_str()); lv_obj_clear_flag(iAvLbl, LV_OBJ_FLAG_HIDDEN); }
+  else lv_obj_add_flag(iAvLbl, LV_OBJ_FLAG_HIDDEN);
   for (int i = n - 1; i >= 0; i--) {  // el más nuevo arriba
     const InfoView &v = snap[i];
     String k = v.kind;
-    uint32_t col = k == "mail" ? 0xF5C418 : k == "granola" ? 0x7fd18b : k == "cursor" ? 0x78a6ff : 0x9a9a9a;
-    const char *nm = k == "mail" ? "Mail" : k == "granola" ? "Granola" : k == "cursor" ? "Cursor" : "Nota";
+    uint32_t col = k == "mail" ? COL_GOLD : k == "granola" ? COL_GREEN : k == "cursor" ? COL_BLUE : COL_SUB;
+    const char *nm = k == "mail" ? "MAIL" : k == "granola" ? "GRANOLA" : k == "cursor" ? "CURSOR" : "NOTA";
     lv_obj_t *c = card(iList, 220);
-    lv_obj_t *top = lv_obj_create(c);
-    lv_obj_set_size(top, 200, 16); lv_obj_set_style_bg_opa(top, LV_OPA_TRANSP, 0); lv_obj_set_style_border_width(top, 0, 0);
-    lv_obj_set_style_pad_all(top, 0, 0); lv_obj_clear_flag(top, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_t *dot = lv_obj_create(top); lv_obj_set_size(dot, 8, 8); lv_obj_set_style_radius(dot, 4, 0);
-    lv_obj_set_style_bg_color(dot, LVC(col), 0); lv_obj_set_style_border_width(dot, 0, 0); lv_obj_align(dot, LV_ALIGN_LEFT_MID, 0, 0);
-    lv_obj_t *kl = label(top, &lv_font_montserrat_12, 0x888888, nm); lv_obj_align(kl, LV_ALIGN_LEFT_MID, 14, 0);
-    if (v.count > 0) { lv_obj_t *cl = label(top, &lv_font_montserrat_12, col, String(v.count).c_str()); lv_obj_align(cl, LV_ALIGN_RIGHT_MID, 0, 0); }
-    lv_obj_t *tl = label(c, &lv_font_montserrat_14, 0xdddddd, fold(String(v.title)).c_str());
-    lv_obj_set_width(tl, 200); lv_label_set_long_mode(tl, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_border_side(c, LV_BORDER_SIDE_LEFT, 0); lv_obj_set_style_border_width(c, 3, 0); lv_obj_set_style_border_color(c, LVC(col), 0);
+    lv_obj_set_style_radius(c, 12, 0);
+    lv_obj_t *top = plain(c, 196, 14);
+    lv_obj_t *kl = label(top, &lv_font_montserrat_12, col, nm); lv_obj_align(kl, LV_ALIGN_LEFT_MID, 0, 0); lv_obj_set_style_text_letter_space(kl, 1, 0);
+    if (v.count > 0) { lv_obj_t *cl = label(top, &lv_font_montserrat_12, COL_SUB, String(v.count).c_str()); lv_obj_align(cl, LV_ALIGN_RIGHT_MID, 0, 0); }
+    lv_obj_t *tl = label(c, &lv_font_montserrat_14, COL_TXT, fold(String(v.title)).c_str());
+    lv_obj_set_width(tl, 196); lv_label_set_long_mode(tl, LV_LABEL_LONG_WRAP);
   }
 }
 void setInfo(bool open) {
   if (open == infoOpen) return;
   infoOpen = open;
   if (uiMode != UI_BOLSILLO && iPnl) {
-    if (open) { rebuildInfo(); lv_obj_clear_flag(iPnl, LV_OBJ_FLAG_HIDDEN); lv_obj_scroll_to_y(iPnl, 0, LV_ANIM_OFF); }
+    if (open) { rebuildInfo(); rebuildAgenda(); agendaWanted = true; agendaScroll = true; lv_obj_clear_flag(iPnl, LV_OBJ_FLAG_HIDDEN); lv_obj_scroll_to_y(iPnl, 0, LV_ANIM_OFF); }
     lv_anim_t a; lv_anim_init(&a);
     lv_anim_set_var(&a, iPnl); lv_anim_set_exec_cb(&a, animIX);
     lv_anim_set_values(&a, lv_obj_get_x(iPnl), open ? 0 : -SW);
@@ -1078,7 +1286,8 @@ void handleTouch() {
   if (down) {
     if (!tDown) { tDown = true; tx0 = x; ty0 = y; tStart = now; longFired = false; tSamples = 0; }
     tx = x; ty = y; tSamples++;
-    if (panelOpen || usageOpen || infoOpen) return;
+    if (screenOff && tSamples >= 3) wake();  // con la pantalla apagada, un toque sostenido la prende
+    if (panelOpen || ctlOpen || infoOpen) return;
     touchLooking = true; touchLX = (x - 120) / 100.0f; touchLY = (y - 110) / 100.0f;
     if (!longFired && now - tStart > 450 && abs(tx - tx0) < 18 && abs(ty - ty0) < 18) {
       longFired = true;
@@ -1089,12 +1298,13 @@ void handleTouch() {
     int dx = tx - tx0, dy = ty - ty0;
     uint32_t dur = now - tStart;
     if (tSamples < 3 || dur < 60) return;  // toque fantasma del sensor: ignorar
+    lastInteraction = now;
     if (panelOpen) {
       if (tSamples >= 3 && dy < -60 && ty0 > 120 && abs(dy) > 2 * abs(tx - tx0)) setPanel(false);  // deslizar hacia arriba desde abajo: cerrar
       return;
     }
-    if (usageOpen) {
-      if (tSamples >= 3 && dy > 60 && ty0 < 120 && abs(dy) > 2 * abs(tx - tx0)) setUsage(false);  // deslizar hacia abajo: cerrar
+    if (ctlOpen) {
+      if (tSamples >= 3 && dy > 60 && ty0 < 120 && abs(dy) > 2 * abs(tx - tx0)) setControl(false);  // deslizar hacia abajo: cerrar
       return;
     }
     if (infoOpen) {
@@ -1104,7 +1314,7 @@ void handleTouch() {
     }
     if (longFired) { stopListen(); return; }
     if (ty0 < 90 && dy > 60 && abs(dy) > 2 * abs(dx) && dur < 900) { setPanel(true); return; }  // deslizar desde arriba: panel
-    if (ty0 > 150 && dy < -60 && abs(dy) > 2 * abs(dx) && dur < 900) { setUsage(true); return; }  // deslizar desde abajo: uso de IA
+    if (ty0 > 150 && dy < -60 && abs(dy) > 2 * abs(dx) && dur < 900) { setControl(true); return; }  // deslizar desde abajo: centro de control
     if (dx > 60 && abs(dx) > 2 * abs(dy) && dur < 900) { setInfo(true); return; }  // deslizar a la derecha: avisos
     if (abs(dx) > 40 || abs(dy) > 40) return;  // otros deslizamientos: nada
     if (dy < -60) { wake(); return; }
@@ -1160,7 +1370,7 @@ void enterSuspend() {
 float shakeScore = 0;
 void handleImu() {
   static uint32_t last = 0;
-  if (!imuOk || millis() - last < 10) return;
+  if (!imuOk || millis() - last < imuMs) return;
   float dt = min(0.05f, (millis() - last) / 1000.0f);
   last = millis();
   imuRead();
@@ -1212,6 +1422,13 @@ void petTick() {
   // reposo: pantalla tenue tras 5 min sin uso (2 min de noche); cualquier toque la despierta
   if (!pet.asleep && now > wakeUntil && now - lastInteraction > (night ? 120000UL : 300000UL) && !speakingNow && !thinkingNow) pet.asleep = true;
   if (wasAsleep != pet.asleep) applyBrightness();
+  {
+    uint32_t idle = now - lastInteraction;
+    bool busy = speakingNow || thinkingNow || listening || ctlOpen || panelOpen || infoOpen || now < wakeUntil;
+    Pw want = busy ? PW_ACTIVE : idle < 60000UL ? PW_ACTIVE : !pet.asleep ? PW_IDLE : PW_DIM;
+    if (want == PW_DIM && !charging && idle > (night ? 300000UL : 600000UL)) want = PW_OFF;
+    applyPower(want);
+  }
   baseExpr = pet.asleep ? E_SLEEP : E_IDLE;
   uint32_t mv = analogReadMilliVolts(BAT_ADC) * 3;
   charging = digitalRead(CHG_PIN) == LOW;
@@ -1220,7 +1437,8 @@ void petTick() {
   if (timeOk && getLocalTime(&t, 0)) { snprintf(b, sizeof b, "%02d:%02d", t.tm_hour, t.tm_min); lv_label_set_text(lblTime, b); }
   if (batteryPct >= 0) { snprintf(b, sizeof b, "%s%d%%", charging ? LV_SYMBOL_CHARGE " " : "", batteryPct); lv_label_set_text(lblBatt, b); }
   if (panelOpen) updatePanel();
-  static uint32_t lastU = 0; if (usageOpen && now - lastU > 30000) { lastU = now; usageWanted = true; }
+  static uint32_t lastU = 0; if (ctlOpen && now - lastU > 20000) { lastU = now; ctlWanted = true; }
+  static uint32_t lastA = 0; if (infoOpen && now - lastA > 300000) { lastA = now; agendaWanted = true; }
 }
 
 void consumeBrain() {
@@ -1248,7 +1466,7 @@ void renderFrame() {
   lookX = lerpf(lookX, lookTX, lk); lookY = lerpf(lookY, lookTY, lk);
   bounceV += (0 - bounce) * 0.18f; bounceV *= 0.8f; bounce += bounceV;
   uint32_t t0 = micros();
-  if (!panelOpen && !usageOpen && uiMode == UI_BOLSILLO) {
+  if (!panelOpen && !ctlOpen && uiMode == UI_BOLSILLO) {
     InfoView snap[6];
     int n = 0, unread = 0;
     portENTER_CRITICAL(&mux);
@@ -1269,7 +1487,7 @@ void renderFrame() {
       a.x1 = dirty.x; a.y1 = dirty.y; a.x2 = dirty.x + dirty.w - 1; a.y2 = dirty.y + dirty.h - 1;
       lv_obj_invalidate_area(faceCanvas, &a);
     }
-  } else if (!panelOpen && !usageOpen && !infoOpen && uiMode == UI_RING) {
+  } else if (!panelOpen && !ctlOpen && !infoOpen && uiMode == UI_RING) {
     static RingState rs;
     static float spinAcc = 0, tAcc = 0;
     static uint32_t lastMs = 0;
@@ -1308,9 +1526,9 @@ void renderFrame() {
     if (el > 1100 && el < 5200) a = el < 2000 ? (el - 1100) / 900.0f : (el > 4200 ? (5200 - el) / 1000.0f : 1.0f);
     int opa = (int)(255 * clamp01(a));
     if (opa != lastOpa) { lv_obj_set_style_text_opa(lblBrand, (lv_opa_t)opa, 0); lastOpa = opa; }
-  } else if (!panelOpen && !usageOpen && !infoOpen) { drawSilhouette(e, now); drawOverlays(now); lv_obj_invalidate(faceCanvas); }
+  } else if (!panelOpen && !ctlOpen && !infoOpen) { drawSilhouette(e, now); drawOverlays(now); lv_obj_invalidate(faceCanvas); }
   if (infoOpen && uiMode != UI_BOLSILLO && infoN != infoShown) rebuildInfo();
-  updateUsage();
+  updateControl(); updateAgenda();
   tRender = micros() - t0; frames++;
   bool showSub = now < subUntil && !listening && !speakingNow;
   lv_label_set_text(lblSub, showSub ? subText.c_str() : "");
@@ -1435,7 +1653,11 @@ String runCmd(String l, bool remote) {
   if (w == "despertar" || w == "wake") { wake(); return "despierto"; }
   if (w == "modelo") { if (!arg.length()) return "modelo actual: " + brainModel + " | opciones: " + modelOpts; modelWanted = arg; modelChange = true; brainModel = arg; return "cambiando modelo a " + arg; }
   if (w == "fisica") return fmt("jYaw %.3f jPitch %.3f jRoll %.3f jX %.1f jY %.1f | look %.2f %.2f -> %.2f %.2f | tilt %.2f %.2f | gyro %.1f %.1f %.1f", jYaw, jPitch, jRoll, jX, jY, lookX, lookY, lookTX, lookTY, tiltX, tiltY, gx, gy, gz);
-  if (w == "uso") { setUsage(arg != "cerrar"); return usageOpen ? "uso abierto" : "uso cerrado"; }
+  if (w == "energia") { static const char *nm[] = {"activa", "reposo", "tenue", "apagada"}; return fmt("energia: %s | cpu %u MHz | cuadro %lu ms | imu %lu ms | poll %lu s | pantalla %s | ram libre %u KB | sin uso %lu s | ocupada: voz=%d pensando=%d escucha=%d paneles=%d%d%d espera=%ld s", nm[pw], getCpuFrequencyMhz(), (unsigned long)frameMs, (unsigned long)imuMs, (unsigned long)pollMs / 1000, screenOff ? "apagada" : "encendida", ESP.getFreeHeap() / 1024, (unsigned long)((millis() - lastInteraction) / 1000), (int)speakingNow, (int)thinkingNow, (int)listening, (int)panelOpen, (int)ctlOpen, (int)infoOpen, (long)(wakeUntil > millis() ? (wakeUntil - millis()) / 1000 : 0)); }
+  if (w == "ctljson") { ctlJson = arg; ctlNew = true; return "OK"; }       // diagnóstico: inyecta lo que respondería /control
+  if (w == "agendajson") { agendaJson = arg; agendaNew = true; return "OK"; }  // ídem con /agenda
+  if (w == "control") { setControl(arg != "cerrar"); return ctlOpen ? "control abierto" : "control cerrado"; }
+  if (w == "hoy") { setInfo(arg != "cerrar"); return infoOpen ? "hoy abierto" : "hoy cerrado"; }
   if (w == "scroll") { lv_obj_scroll_to_y(pnl, arg.toInt(), LV_ANIM_OFF); return "OK"; }
   if (w == "suspender") { suspendWanted = true; return "suspendiendo (se reactiva con el boton del medio)"; }
   if (w == "anillo") return fmt("anillo: particulas %lu us | color %lu us | total %lu us", (unsigned long)ringUs[0], (unsigned long)ringUs[1], (unsigned long)ringUs[2]);
@@ -1458,7 +1680,7 @@ void handleSerial() {
   while (Serial.available()) {
     char ch = Serial.read();
     if (ch == '\r') continue;
-    if (ch != '\n') { if (serialLine.length() < 300) serialLine += ch; continue; }
+    if (ch != '\n') { if (serialLine.length() < 1800) serialLine += ch; continue; }
     String r = runCmd(serialLine, false); serialLine = "";
     if (r.length()) Serial.println(r);
   }
@@ -1547,7 +1769,7 @@ void loop() {
   consumeBrain();
   static uint32_t lastFrame = 0;
   uint32_t now = millis();
-  if (now - lastFrame >= 33) { lastFrame = now; renderFrame(); }
+  if (!screenOff && now - lastFrame >= frameMs) { lastFrame = now; renderFrame(); }
   uint32_t t1 = micros(); lv_timer_handler(); uint32_t dl = micros() - t1; if (dl > 2000) tLvgl = dl;
-  delay(1);
+  delay(pw == PW_ACTIVE ? 1 : pw == PW_IDLE ? 6 : 15);
 }

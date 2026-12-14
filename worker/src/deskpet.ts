@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { dayWindow, parseAgenda } from "./agenda";
 import { cardFromLegacySay, json, shapePoll, type Card } from "./contract";
 import { cronPlan, cursorCard, shouldFetchLatestMail, type CronState } from "./proactive";
 import { completeTurn, hashText, MODELS, parseTurn, pcm16ToWav, pickProvider, polishPcm, SYSTEM, VOICE, type Provider, type Turn } from "./voice";
@@ -39,7 +40,9 @@ export class DeskpetHub extends DurableObject<Env> {
       if (req.method === "POST" && url.pathname === "/brain") return await this.brain(await req.json().catch(() => ({})));
       if (req.method === "POST" && url.pathname === "/listen") return await this.listen(req);
       if (req.method === "POST" && url.pathname === "/config") return await this.config(await req.json().catch(() => ({})));
-      if (req.method === "GET" && url.pathname === "/usage") return await this.usage();
+      if (req.method === "GET" && url.pathname === "/control") return this.control({});
+      if (req.method === "POST" && url.pathname === "/control") return this.control(await req.json().catch(() => ({})));
+      if (req.method === "GET" && url.pathname === "/agenda") return await this.agenda();
       if (req.method === "GET" && (url.pathname === "/" || url.pathname === "")) return await this.status();
       if (req.method === "POST" && url.pathname === "/cron") return await this.cron();
       if (req.method === "POST" && url.pathname === "/agent") return await this.launchAgent(await req.json().catch(() => ({})));
@@ -206,12 +209,65 @@ export class DeskpetHub extends DurableObject<Env> {
     return json(200, { modelo: now?.model || "-", modelos: now ? MODELS[now.name] : [] });
   }
 
-  private usage(): Response {
+  /** Avisos que se pueden silenciar desde el panel de la placa. Acá no hay herramientas: el cerebro solo conversa. */
+  private static readonly AVISOS = [
+    { id: "gmail", n: "Gmail", d: "avisos de mail" },
+    { id: "granola", n: "Granola", d: "avisos de reuniones" },
+    { id: "cursor", n: "Cursor", d: "avisos del agente" },
+  ];
+
+  private offSet(): Set<string> {
+    try {
+      return new Set(JSON.parse(this.meta("off") || "[]") as string[]);
+    } catch {
+      return new Set();
+    }
+  }
+
+  private control(body: unknown): Response {
+    const b = (body && typeof body === "object" ? body : {}) as { set?: string; on?: boolean; accion?: string; privado?: boolean; perfil?: string };
+    const off = this.offSet();
+    if (b.accion === "nueva" || b.perfil === "todo") {
+      this.setMeta("history", "[]");
+      this.setMeta("privado", "0");
+    }
+    if (typeof b.privado === "boolean") {
+      this.setMeta("privado", b.privado ? "1" : "0");
+      this.setMeta("history", "[]");
+    }
+    if (b.set && DeskpetHub.AVISOS.some((a) => a.id === b.set)) {
+      if (b.on === false) off.add(b.set);
+      else off.delete(b.set);
+      this.setMeta("off", JSON.stringify([...off]));
+    }
     return json(200, {
-      claude_code: { bloque_tokens: 0, hoy_tokens: 0, semana_tokens: 0 },
-      cerebro: { proveedor: this.provider()?.name || "ninguno", modelo: this.provider()?.model || "-" },
-      grok: { estado: this.env.XAI_API_KEY ? "clave presente" : "sin clave de xAI" },
+      conectores: DeskpetHub.AVISOS.map((a) => ({ ...a, on: !off.has(a.id), fijo: true })),
+      privado: this.meta("privado") === "1",
+      perfil: this.meta("privado") === "1" ? "privado" : "",
+      expira_min: 0,
+      charla: Math.floor(this.history().length / 2),
+      modelo: this.provider()?.model || "-",
     });
+  }
+
+  private async agenda(): Promise<Response> {
+    const now = new Date();
+    const { fecha, min, max } = dayWindow(now);
+    const base = { fecha, eventos: [] as unknown[], estado: "ok", act: now.toLocaleTimeString("en-GB", { timeZone: "America/Argentina/Buenos_Aires", hour: "2-digit", minute: "2-digit" }) };
+    if (!this.env.COMPOSIO_API_KEY) return json(200, { ...base, estado: "sin_composio" });
+    try {
+      const data = await this.composio("GOOGLECALENDAR_EVENTS_LIST", {
+        calendarId: "primary", timeMin: min, timeMax: max, singleEvents: true, orderBy: "startTime", maxResults: 30,
+      });
+      const rec = data as { successful?: boolean; error?: string };
+      if (rec && rec.successful === false) {
+        const msg = String(rec.error || "").slice(0, 120);
+        return json(200, { ...base, estado: /connection|connected/i.test(msg) ? "sin_conexion" : "error", msg });
+      }
+      return json(200, { ...base, eventos: parseAgenda(data, now) });
+    } catch (err) {
+      return json(200, { ...base, estado: "error", msg: err instanceof Error ? err.message.slice(0, 120) : "error" });
+    }
   }
 
   private status(): Response {
@@ -278,7 +334,11 @@ export class DeskpetHub extends DurableObject<Env> {
 
   private async cron(): Promise<Response> {
     const hour = Number(new Date().toLocaleString("en-US", { hour: "numeric", hour12: false, timeZone: "America/Argentina/Buenos_Aires" }));
+    const off = this.offSet();
     const plan = cronPlan(Math.floor(Date.now() / 1000), hour, this.cronState());
+    plan.gmail &&= !off.has("gmail");
+    plan.granola &&= !off.has("granola");
+    plan.cursor &&= !off.has("cursor");
     const done: string[] = [];
     if (plan.gmail && this.env.COMPOSIO_API_KEY) {
       const unread = await this.gmailUnread();

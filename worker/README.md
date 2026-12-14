@@ -14,7 +14,8 @@ Mismo contrato HTTP que `bridge/bridge.py`, sin la Mac prendida. La placa lo usa
 | `POST /listen` | STT + LLM + TTS | PCM 16 kHz adentro, PCM 24 kHz en `GET /audio/:id` |
 | `POST /brain` | LLM + TTS | igual que la placa cuando manda texto |
 | `POST /config` | guarda el modelo | |
-| `GET /usage` | resumen corto | no lee `~/.claude` (eso era de la Mac) |
+| `GET /control`, `POST /control` | avisos prendidos o apagados (Gmail, Granola, Cursor), charla nueva, modo privado | `{"set":"gmail","on":false}`, `{"accion":"nueva"}`, `{"privado":true}` |
+| `GET /agenda` | eventos de hoy de Google Calendar (por Composio) | hora de Buenos Aires |
 | `GET /audio/:id` | PCM desde KV, vive 10 minutos | |
 | `POST /agent` | `POST https://api.cursor.com/v1/agents` | `workOnCurrentBranch: false` |
 | cron `*/5 * * * *` | Gmail, Granola, el run de Cursor | solo tarjetas |

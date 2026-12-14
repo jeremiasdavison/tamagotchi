@@ -102,7 +102,7 @@ def test_composio_tools_are_only_injected_on_the_grok_path():
     assert "function_specs" in grok
     assert "composio.wait(0.1)" in grok
     assert "function_specs" not in think
-    assert "tools=TOOLS" in think
+    assert "tools=live" in src
 
 
 def test_readme_mode_command_is_not_implemented():

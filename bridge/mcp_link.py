@@ -48,7 +48,7 @@ class McpLink:
                 "parameters": schema}})
         return out
 
-    def call(self, tool: str, args: dict) -> str:
+    def call(self, tool: str, args: dict, limit: int = 12000) -> str:
         if not self.wait(5):
             self._start()
             if not self.wait(30):
@@ -62,4 +62,4 @@ class McpLink:
         parts = []
         for c in r.content:
             parts.append(getattr(c, "text", None) or json.dumps(getattr(c, "model_dump", lambda: str(c))(), ensure_ascii=False, default=str))
-        return "\n".join(parts)[:12000]
+        return "\n".join(parts)[:limit]
