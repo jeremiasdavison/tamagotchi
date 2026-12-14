@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { cardFromLegacySay, requestAuthorized, shapePoll } from "../src/contract.ts";
 import { cronPlan, cursorCard, quietHour, shouldFetchLatestMail } from "../src/proactive.ts";
-import { MODELS, parseTurn, pcm16ToWav, pickProvider, polishPcm, SYSTEM } from "../src/voice.ts";
+import { hashText, MODELS, parseTurn, pcm16ToWav, pickProvider, polishPcm, SYSTEM } from "../src/voice.ts";
 
 test("poll shape never carries speech fields", () => {
   const body = shapePoll({ kind: "mail", title: "Factura de la luz que es bastante larga", count: 3 });
@@ -90,9 +90,9 @@ test("the model picked on the panel is used, and unknown ones are ignored", () =
   assert.equal(pickProvider({ XAI_API_KEY: "x" }, "gpt-5.4-nano")?.model, "grok-4.7");
 });
 
-test("system prompt names Deskpet and asks for formal Spanish", () => {
-  assert.ok(SYSTEM.startsWith("Tu nombre es Deskpet."));
-  assert.ok(!SYSTEM.includes("Sos Deskpet"));
+test("system prompt names AI Square and asks for formal Spanish", () => {
+  assert.ok(SYSTEM.startsWith("Tu nombre es AI Square."));
+  assert.ok(!SYSTEM.includes("Sos Deskpet") && !SYSTEM.includes("Deskpet"));
   assert.ok(SYSTEM.includes("usted"));
 });
 
@@ -113,4 +113,9 @@ test("a reply that already comes parsed as an object (Workers AI) still works", 
   assert.equal(turn.reply, "Buenas noches.");
   assert.equal(turn.expression, "happy");
   assert.equal(parseTurn(undefined).reply, "No te entendí.");
+});
+
+test("prompt fingerprint changes when the identity changes", () => {
+  assert.equal(hashText(SYSTEM), hashText(SYSTEM));
+  assert.notEqual(hashText(SYSTEM), hashText(SYSTEM.replace("AI Square", "Deskpet")));
 });

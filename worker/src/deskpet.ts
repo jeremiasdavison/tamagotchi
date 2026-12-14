@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { cardFromLegacySay, json, shapePoll, type Card } from "./contract";
 import { cronPlan, cursorCard, shouldFetchLatestMail, type CronState } from "./proactive";
-import { completeTurn, MODELS, parseTurn, pcm16ToWav, pickProvider, polishPcm, SYSTEM, VOICE, type Provider, type Turn } from "./voice";
+import { completeTurn, hashText, MODELS, parseTurn, pcm16ToWav, pickProvider, polishPcm, SYSTEM, VOICE, type Provider, type Turn } from "./voice";
 
 interface ChatMsg {
   role: "user" | "assistant";
@@ -96,6 +96,13 @@ export class DeskpetHub extends DurableObject<Env> {
   }
 
   private history(): ChatMsg[] {
+    // si cambió el prompt (nombre, tono...), la charla vieja se descarta: el modelo imitaría la identidad anterior
+    const ver = hashText(SYSTEM);
+    if (this.meta("sysver") !== ver) {
+      this.setMeta("sysver", ver);
+      this.setMeta("history", "[]");
+      return [];
+    }
     const raw = this.meta("history");
     if (!raw) return [];
     try {

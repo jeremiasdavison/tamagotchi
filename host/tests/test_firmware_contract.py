@@ -5,14 +5,29 @@ MAIN = (ROOT / "firmware" / "src" / "main.cpp").read_text()
 FACE = (ROOT / "firmware" / "src" / "bolsillo.cpp").read_text()
 
 
-def test_mesh_is_the_default_and_bolsillo_stays_available():
-    # La malla wireframe es la cara que eligió Jeremías (sin ojos); Bolsillo queda con "ui bolsillo".
-    assert 'prefs.getString("ui", "mesh")' in MAIN
-    assert "UiMode uiMode = UI_MESH" in MAIN
-    assert 'arg == "bolsillo"' in MAIN
+def test_ring_is_the_default_and_other_faces_stay_available():
+    # La imagen principal de AI Square es el anillo de partículas; la malla wireframe y Bolsillo siguen con "ui mesh|bolsillo".
+    assert 'prefs.getString("ui", "ring")' in MAIN
+    assert "UiMode uiMode = UI_RING" in MAIN
+    assert 'arg == "ring"' in MAIN and 'arg == "mesh"' in MAIN and 'arg == "bolsillo"' in MAIN
     assert "bolsilloPaint" in MAIN
     assert "lv_obj_invalidate_area" in MAIN
     assert "EN CALMA" in FACE
+
+
+def test_device_is_named_ai_square():
+    assert 'NimBLEDevice::init("AI Square")' in MAIN
+    assert 'WiFi.setHostname("ai-square")' in MAIN
+    assert 'WiFi.softAP("AI-Square-Setup"' in MAIN
+    # los identificadores del protocolo no se renombran: romperían la placa ya configurada
+    assert 'prefs.begin("deskpet"' in MAIN
+    assert "X-Deskpet-Token" in MAIN
+
+
+def test_ring_core_has_no_hardware_dependencies():
+    core = (ROOT / "firmware" / "src" / "ring.h").read_text()
+    assert "Arduino" not in core and "esp_" not in core
+    assert "ringRun" in core and "ringGenerate" in core
 
 
 def test_poll_is_silent_and_keeps_a_standalone_card():
@@ -32,5 +47,5 @@ def test_swipe_right_opens_info_and_https_bridge_is_supported():
     assert "setInfo(true)" in MAIN
     assert "infoOpen" in MAIN
     assert 'cfgBridge.startsWith("https://")' in MAIN
-    assert "secureClient.setCACert" in MAIN
+    assert "secureClient->setCACert(DESKPET_CA_ROOTS)" in MAIN  # un cliente TLS nuevo por pedido
     assert 'Authorization", String("Bearer ")' in MAIN

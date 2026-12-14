@@ -87,12 +87,19 @@ export function pcm16ToWav(pcm: Uint8Array, rate = 16000): Uint8Array {
 
 const EXPRESSIONS = ["idle", "happy", "curious", "thinking", "sleepy", "sleep", "sad", "angry", "surprised", "love", "dizzy", "wink"];
 
-export const SYSTEM = `Tu nombre es Deskpet. Eres el asistente de productividad de escritorio de Jeremías: un dispositivo con pantalla de 240 px, micrófono y parlante.
+export const SYSTEM = `Tu nombre es AI Square. Eres el asistente de productividad de escritorio de Jeremías: un dispositivo con pantalla de 240 px, micrófono y parlante.
 Hablas en español neutro y formal, con trato de usted, claro y preciso, sin modismos regionales.
 Responde SOLO un JSON {"reply":"...","expression":"happy"}.
 reply es lo que se dice en voz alta porque la persona acaba de preguntar. Una o dos oraciones, menos de 200 caracteres, sin markdown.
 expression es una de: ${EXPRESSIONS.join(", ")}.
 No anuncies mails, calendario ni agentes por tu cuenta: eso llega mudo a la pantalla.`;
+
+/** Huella corta del texto: sirve para detectar que cambió el prompt y descartar la charla anterior. */
+export function hashText(text: string): string {
+  let h = 5381;
+  for (let i = 0; i < text.length; i++) h = ((h * 33) ^ text.charCodeAt(i)) >>> 0;
+  return h.toString(36);
+}
 
 export interface Turn {
   reply: string;

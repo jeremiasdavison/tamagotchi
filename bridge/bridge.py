@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deskpet bridge: el "cerebro" del asistente de escritorio. Corre en la Mac.
+"""AI Square bridge: el "cerebro" del asistente de escritorio. Corre en la Mac.
 
 - Piensa con Claude (herramientas de la Mac + tu vault de GitHub como memoria).
 - Escucha y habla con la voz de Grok (xAI: /v1/stt y /v1/tts).
@@ -270,7 +270,7 @@ def usage_summary() -> dict:
 
 @beta_tool
 def uso_ia() -> str:
-    """Uso y límites de IA de Jeremías: Claude Code en esta Mac (bloque de 5 h, hoy, semana) y la API que usa Deskpet (límites restantes por minuto, tokens de hoy)."""
+    """Uso y límites de IA de Jeremías: Claude Code en esta Mac (bloque de 5 h, hoy, semana) y la API que usa AI Square (límites restantes por minuto, tokens de hoy)."""
     return json.dumps(usage_summary(), ensure_ascii=False)
 
 
@@ -343,7 +343,7 @@ def clima(ciudad: str = "") -> str:
 
 @beta_tool
 def recordatorio(minutos: float, texto: str) -> str:
-    """Programa un recordatorio que Deskpet dice en voz alta.
+    """Programa un recordatorio que AI Square dice en voz alta.
 
     Args:
         minutos: En cuántos minutos.
@@ -439,7 +439,7 @@ DEVICE = {"ip": None}
 
 @beta_tool
 def placa(comando: str) -> str:
-    """Controla la placa Deskpet (ESP32-S3) directamente: ejecuta un comando de su consola y devuelve el resultado.
+    """Controla la placa AI Square (ESP32-S3) directamente: ejecuta un comando de su consola y devuelve el resultado.
     Comandos: status | wifi | scan (redes WiFi cercanas) | wifilist | ble on|off (Bluetooth) | blescan [segundos] (dispositivos Bluetooth cercanos) |
     sensores | imu | bateria | temp | memoria | vol <0-100> | volup | voldown | brillo <0-100> | mic on|off |
     expr <idle|happy|curious|thinking|sleepy|sleep|sad|angry|surprised|love|dizzy> | panel abrir|cerrar | beep [hz] [ms] |
@@ -460,7 +460,7 @@ def placa(comando: str) -> str:
 
 @beta_tool
 def cara(expresion: str) -> str:
-    """Expresión de la cara de Deskpet para esta respuesta.
+    """Expresión de la imagen de AI Square para esta respuesta.
 
     Args:
         expresion: idle, happy, curious, thinking, sleepy, sad, angry, surprised, love, dizzy o wink.
@@ -475,7 +475,7 @@ TOOLS = [placa, uso_ia, listar_proyectos, lanzar_agente_codigo, buscar_en_vault,
 
 
 def build_system() -> str:
-    return f"""Tu nombre es Deskpet. Eres el asistente de productividad de escritorio de Jeremías: un dispositivo con pantalla, micrófono y parlante. Tu objetivo es ayudarlo a trabajar mejor: organizar el día, recordar pendientes, buscar en sus notas y apps, y resolver tareas rápido.
+    return f"""Tu nombre es AI Square. Eres el asistente de productividad de escritorio de Jeremías: un dispositivo con pantalla, micrófono y parlante. Tu objetivo es ayudarlo a trabajar mejor: organizar el día, recordar pendientes, buscar en sus notas y apps, y resolver tareas rápido.
 Tu respuesta se dice EN VOZ ALTA. {cfg["tono"]} Máximo 2 oraciones cortas (menos de 200 caracteres). Nada de emojis, markdown, listas, URLs ni símbolos raros.
 Antes de responder llamá a `cara` con la expresión que acompaña lo que decís.
 Tenés acceso a la base de conocimiento personal de Jeremías (su vault de Obsidian en GitHub). Cuando pregunte por sus proyectos, clientes, reuniones, decisiones, metas, aprendizajes o cualquier cosa suya, primero usá `buscar_en_vault`, después `leer_nota` con la nota más relevante (siempre leela, no respondas solo con el nombre de la nota), y respondé con el dato concreto que encontraste (resumido para decir en voz alta).
@@ -826,7 +826,7 @@ if __name__ == "__main__":
     threading.Thread(target=vault_loop, daemon=True).start()
     mdns = subprocess.Popen(["dns-sd", "-R", "Deskpet Bridge", "_deskpet._tcp", "local", str(PORT)],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    print(f"Deskpet bridge en :{PORT} | cerebro {LLM_MODEL if USE_GROK else MODEL} ({PROVIDER}) | voz: {'sí' if VOICE else 'NO (falta clave)'} | composio: {'conectando' if composio else 'no configurado'} | vault: {VAULT}")
+    print(f"AI Square bridge en :{PORT} | cerebro {LLM_MODEL if USE_GROK else MODEL} ({PROVIDER}) | voz: {'sí' if VOICE else 'NO (falta clave)'} | composio: {'conectando' if composio else 'no configurado'} | vault: {VAULT}")
     try:
         ThreadingHTTPServer((HOST, PORT), H).serve_forever()
     finally:

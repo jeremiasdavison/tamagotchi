@@ -1,6 +1,8 @@
-# ✦ Deskpet
+# ✦ AI Square
 
-Asistente de productividad de escritorio en una Waveshare ESP32-S3-Touch-LCD-1.54: cara wireframe, voz y cerebro (OpenAI), con acceso a tu vault, a tus apps de Composio y control total de la placa.
+<p align="center"><img src="docs/brand/ai-square-ring-2048.png" width="360" alt="AI Square"></p>
+
+Asistente de productividad de escritorio en una Waveshare ESP32-S3-Touch-LCD-1.54. Imagen principal: un anillo de partículas que reacciona a la voz, al pensamiento y al movimiento de la placa. Voz y cerebro (OpenAI), con acceso a tu vault, a tus apps de Composio y control total de la placa.
 
 ## Puesta en marcha
 
@@ -22,7 +24,7 @@ Asistente de productividad de escritorio en una Waveshare ESP32-S3-Touch-LCD-1.5
 | Deslizar hacia arriba (desde abajo) en el panel | Cerrar el panel |
 | Deslizar hacia arriba desde abajo | Uso de IA: Claude Code (bloque de 5 h, hoy, semana), límites de la API del cerebro y estado de Grok |
 | Deslizar hacia la derecha | Avisos mudos (mails, recordatorios, agente). Un punto naranja aparece si hay algo sin leer. Toque o deslizar a la izquierda cierra |
-| Cara | `ui mesh` (default, malla wireframe) o `ui bolsillo` por serial |
+| Imagen principal | `ui ring` (default, anillo de partículas), `ui mesh` (cara wireframe) o `ui bolsillo` por serial |
 | Mover o girar la placa | La cara reacciona con inercia (giroscopio) |
 | Sacudir | Se marea |
 
@@ -45,7 +47,7 @@ El agente usa la herramienta `placa` (API `POST http://<ip-placa>/cmd` con el to
 
 ## Agentes de código
 
-Pedile por voz que abra Claude Code (o Grok Build, si tenés su CLI `grok` instalada) en una carpeta de `~/Projects` con una tarea. Deskpet confirma qué va a lanzar y, con tu sí, abre una Terminal nueva con el agente trabajando a la vista.
+Pedile por voz que abra Claude Code (o Grok Build, si tenés su CLI `grok` instalada) en una carpeta de `~/Projects` con una tarea. AI Square confirma qué va a lanzar y, con tu sí, abre una Terminal nueva con el agente trabajando a la vista.
 
 ## Sin la Mac
 
@@ -63,3 +65,9 @@ python3 poc.py
 ```
 
 Mapa del render y por qué se siente lento: `docs/ARQUITECTURA.md`. Las tres caras: `docs/DISENO.md`. Composio y un agente de Cursor en la nube: `docs/INTEGRACIONES.md`.
+
+## Imagen principal y nombre
+
+El anillo lo dibuja `firmware/src/ring.h` (el mismo código sirve para la placa y para imágenes de alta resolución). En la placa se acumula en 240x240 con reparto bilineal entre píxeles (movimiento con precisión de subpíxel) y tramado ordenado al pasar a color de 16 bits, para sacarle el máximo a la pantalla.
+Para regenerar las imágenes en 4096 px (sobre negro y con transparencia): `tools/ring_master.sh`. Vista previa en la Mac de lo que dibuja la placa: `tools/ring_preview.cpp`.
+Nombre visible del dispositivo: **AI Square** (Bluetooth, hostname, red de configuración `AI-Square-Setup` con clave `aisquare1234`, panel y arranque).

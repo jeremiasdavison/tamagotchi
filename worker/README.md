@@ -1,4 +1,4 @@
-# Deskpet bridge (Cloudflare Worker)
+# AI Square bridge (Cloudflare Worker)
 
 Mismo contrato HTTP que `bridge/bridge.py`, sin la Mac prendida. La placa lo usa si en la NVS guardás una URL `https://`. Si `bridge` está vacío, sigue el mDNS de la Mac.
 

@@ -1,4 +1,4 @@
-// Deskpet v4 — Waveshare ESP32-S3-Touch-LCD-1.54
+// AI Square — Waveshare ESP32-S3-Touch-LCD-1.54
 // Interfaz con LVGL 8 + silueta luminosa (sin rasgos) dibujada con campos de distancia.
 // Estética del vault de Jeremías: negro #080808, grises, acento #F5C418.
 #include <Arduino.h>
@@ -15,6 +15,7 @@
 #include <time.h>
 #include <math.h>
 #include "audio.h"
+#include "ring_state.h"
 #include "bolsillo.h"
 #include "ca_roots.h"
 #include <WiFiClientSecure.h>
@@ -43,7 +44,7 @@
 #define QMI_ADDR 0x6B
 #define SW 240
 #define SH 240
-#define FW_VERSION "5.8"
+#define FW_VERSION "5.9"
 
 Arduino_DataBus *bus = new Arduino_ESP32SPI(LCD_DC, LCD_CS, LCD_SCK, LCD_MOSI, GFX_NOT_DEFINED);
 Arduino_GFX *panel = new Arduino_ST7789(bus, LCD_RST, 0, true, SW, SH);
@@ -120,8 +121,10 @@ WiFiClientSecure *secureClient = nullptr;  // uno nuevo por pedido: reutilizarlo
 bool bridgeHttps = false;
 String bridgeHost, bridgeOrigin;
 int bridgePort = 8787;
-enum UiMode { UI_MESH, UI_BOLSILLO };
-UiMode uiMode = UI_MESH;  // cara por defecto: malla wireframe (Bolsillo con "ui bolsillo")
+enum UiMode { UI_MESH, UI_BOLSILLO, UI_RING };
+UiMode uiMode = UI_RING;  // imagen principal: anillo de partículas ("ui mesh" = cara wireframe, "ui bolsillo")
+uint32_t ringT0 = 0;      // arranque de la animación de formación (0 = reiniciar)
+lv_obj_t *lblBrand = nullptr;
 InfoView infoQ[6];
 int infoN = 0;
 volatile int infoUnread = 0;
@@ -359,6 +362,7 @@ void drawSpark(float x, float y, float s, uint16_t c) {
 void drawOverlays(uint32_t now) {
   if (infoUnread > 0) { g->fillCircle(132, 11, 3, C(K_ACC)); }
   drawSpark(120, 11, 4.5f, C(bridgeOk ? K_ACC : (wifiOk ? K_DIM : RGB{110, 45, 45})));
+  if (uiMode == UI_RING) return;
   if (listening) {
     int m = 6 - (int)(micLevel * 4), L = 18 + (int)(micLevel * 10);
     uint16_t a = C(K_ACC);
@@ -393,6 +397,7 @@ void touchCb(lv_indev_drv_t *, lv_indev_data_t *data) {
   data->point.x = tpX; data->point.y = tpY;
 }
 
+extern uint32_t ringUs[3];
 extern volatile bool suspendWanted;
 void onModel(lv_event_t *e);
 void bleStop();
@@ -449,6 +454,8 @@ void buildUI() {
   lv_obj_set_pos(faceCanvas, 0, 0);
   lblTime = label(scr, &lv_font_montserrat_12, 0x7d8f99, ""); lv_obj_set_pos(lblTime, 10, 4);
   lblBatt = label(scr, &lv_font_montserrat_12, 0x7d8f99, ""); lv_obj_align(lblBatt, LV_ALIGN_TOP_RIGHT, -10, 4);
+  lblBrand = label(scr, &lv_font_montserrat_20, 0xe6e6e6, "AI Square");
+  lv_obj_align(lblBrand, LV_ALIGN_CENTER, 0, 1); lv_obj_set_style_text_opa(lblBrand, LV_OPA_TRANSP, 0);
   lblSub = label(scr, &lv_font_montserrat_14, 0x9a9a9a, "");
   lv_obj_set_width(lblSub, 220); lv_label_set_long_mode(lblSub, LV_LABEL_LONG_WRAP);
   lv_obj_set_style_text_align(lblSub, LV_TEXT_ALIGN_CENTER, 0);
@@ -477,7 +484,7 @@ void buildUI() {
   pDate = label(hdr, &lv_font_montserrat_12, 0x555555, ""); lv_obj_align(pDate, LV_ALIGN_BOTTOM_LEFT, 2, 0);
   lv_obj_t *dot = lv_obj_create(hdr); lv_obj_set_size(dot, 8, 8); lv_obj_set_style_radius(dot, 4, 0);
   lv_obj_set_style_bg_color(dot, LVC(0xF5C418), 0); lv_obj_set_style_border_width(dot, 0, 0); lv_obj_align(dot, LV_ALIGN_TOP_RIGHT, -2, 12);
-  lv_obj_t *brand = label(hdr, &lv_font_montserrat_12, 0x888888, "deskpet"); lv_obj_align(brand, LV_ALIGN_TOP_RIGHT, -16, 7);
+  lv_obj_t *brand = label(hdr, &lv_font_montserrat_12, 0x888888, "AI Square"); lv_obj_align(brand, LV_ALIGN_TOP_RIGHT, -16, 7);
 
   lv_obj_t *c;
   c = card(pnl, 106); label(c, &lv_font_montserrat_12, 0x555555, "WiFi");
@@ -563,7 +570,7 @@ void buildUI() {
   uSem = label(c1, &lv_font_montserrat_12, 0xdddddd, "");
 
   lv_obj_t *c2 = card(uPnl, 220);
-  uApiTitle = label(c2, &lv_font_montserrat_12, 0x555555, "Cerebro Deskpet");
+  uApiTitle = label(c2, &lv_font_montserrat_12, 0x555555, "Cerebro IA");
   uReq = label(c2, &lv_font_montserrat_12, 0x888888, "Pedidos por minuto"); uReqBar = thinBar(c2, 198, 0xF5C418);
   uTok = label(c2, &lv_font_montserrat_12, 0x888888, "Tokens por minuto"); uTokBar = thinBar(c2, 198, 0xdddddd);
   uApiHoy = label(c2, &lv_font_montserrat_12, 0xdddddd, "");
@@ -610,7 +617,7 @@ void updateUsage() {
   lv_label_set_text(uHoy, (String("Hoy  ") + human(cc["hoy_tokens"] | 0L) + "  -  " + String((int)(cc["hoy_mensajes"] | 0)) + " msj").c_str());
   lv_label_set_text(uSem, (String("7 dias  ") + human(cc["semana_tokens"] | 0L) + "  -  " + String((int)(cc["semana_mensajes"] | 0)) + " msj").c_str());
   JsonObject br = d["cerebro"];
-  lv_label_set_text(uApiTitle, (String("Cerebro Deskpet - ") + (const char *)(br["modelo"] | "-")).c_str());
+  lv_label_set_text(uApiTitle, (String("Cerebro IA - ") + (const char *)(br["modelo"] | "-")).c_str());
   long lr = String((const char *)(br["limit-requests"] | "0")).toInt(), rr = String((const char *)(br["remaining-requests"] | "0")).toInt();
   long lt = String((const char *)(br["limit-tokens"] | "0")).toInt(), rt = String((const char *)(br["remaining-tokens"] | "0")).toInt();
   if (lr > 0) { lv_label_set_text(uReq, (String("Pedidos/min  ") + human(rr) + " / " + human(lr)).c_str()); lv_bar_set_value(uReqBar, (int)(100 * rr / lr), LV_ANIM_ON); }
@@ -655,14 +662,14 @@ void updatePanel() {
   if (wifiOk) {
     lv_label_set_text(pWifi, fold(WiFi.SSID()).c_str());
     snprintf(b, sizeof b, "%d dBm", WiFi.RSSI()); lv_label_set_text(pWifiSub, b);
-  } else { lv_label_set_text(pWifi, portalOn ? "Config" : "Sin red"); lv_label_set_text(pWifiSub, portalOn ? "Deskpet-Setup" : "buscando"); }
+  } else { lv_label_set_text(pWifi, portalOn ? "Config" : "Sin red"); lv_label_set_text(pWifiSub, portalOn ? "AI-Square-Setup" : "buscando"); }
   lv_label_set_text(pBrain, bridgeOk ? fold(brainModel).c_str() : "Desconectado");
   lv_label_set_text(pBrainSub, bridgeOk ? fold(brainInfo).c_str() : "prende el bridge");
   lv_obj_set_style_text_color(pBrain, LVC(bridgeOk ? 0xF5C418 : 0x888888), 0);
   if (batteryPct >= 0) { snprintf(b, sizeof b, "%d%%", batteryPct); lv_label_set_text(pBatt, b); lv_bar_set_value(pBattBar, batteryPct, LV_ANIM_OFF); }
   lv_label_set_text(pBattSub, charging ? "Cargando" : "En uso");
   lv_label_set_text(pBt, bleOn ? "Activo" : "Apagado"); lv_obj_set_style_text_color(pBt, LVC(bleOn ? 0xF5C418 : 0xdddddd), 0);
-  lv_label_set_text(pBtSub, bleOn ? "visible: Deskpet" : "el agente lo activa");
+  lv_label_set_text(pBtSub, bleOn ? "visible: AI Square" : "el agente lo activa");
   snprintf(b, sizeof b, "fw %s  -  %s", FW_VERSION, wifiOk ? WiFi.localIP().toString().c_str() : "sin IP"); lv_label_set_text(pFoot, b);
 }
 
@@ -735,11 +742,11 @@ bool addNet(const String &ssid, const String &pass) {
   wifiMulti.addAP(ssid.c_str(), pass.c_str()); netCount++;
   return true;
 }
-const char *PORTAL_HTML = R"HTML(<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><style>body{font-family:ui-monospace,Menlo,monospace;background:#080808;color:#888;padding:24px;max-width:420px;margin:auto}h2{color:#ddd;font-weight:600}h2 b{color:#F5C418}input,button{width:100%;padding:13px;margin:6px 0;border-radius:8px;border:1px solid #1a1a1a;background:#0c0c0c;color:#ddd;font:16px ui-monospace,monospace}button{background:#F5C418;color:#080808;font-weight:700;border:0}</style><h2><b>&#10022;</b> deskpet wifi</h2><form method=post action=/save><input name=s placeholder="red (2.4 GHz)"><input name=p type=password placeholder="clave"><button>guardar</button></form>)HTML";
+const char *PORTAL_HTML = R"HTML(<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><style>body{font-family:ui-monospace,Menlo,monospace;background:#080808;color:#888;padding:24px;max-width:420px;margin:auto}h2{color:#ddd;font-weight:600}h2 b{color:#F5C418}input,button{width:100%;padding:13px;margin:6px 0;border-radius:8px;border:1px solid #1a1a1a;background:#0c0c0c;color:#ddd;font:16px ui-monospace,monospace}button{background:#F5C418;color:#080808;font-weight:700;border:0}</style><title>AI Square</title><h2><b>&#10022;</b> AI Square wifi</h2><form method=post action=/save><input name=s placeholder="red (2.4 GHz)"><input name=p type=password placeholder="clave"><button>guardar</button></form>)HTML";
 void startPortal() {
   if (portalOn) return;
   WiFi.mode(WIFI_AP_STA);
-  WiFi.softAP("Deskpet-Setup", "deskpet1234");
+  WiFi.softAP("AI-Square-Setup", "aisquare1234");
   portal.on("/", []() { portal.send(200, "text/html", PORTAL_HTML); });
   portal.on("/save", HTTP_POST, []() {
     bool ok = portal.arg("s").length() && addNet(portal.arg("s"), portal.arg("p"));
@@ -935,7 +942,7 @@ void netTask(void *) {
       Serial.printf("WiFi OK: %s  IP %s\n", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str());
       stopPortal();
       configTzTime("<-03>3", "pool.ntp.org", "time.google.com");
-      mdnsUp = MDNS.begin("deskpet-pet");
+      mdnsUp = MDNS.begin("ai-square");
       lastInfo = 0;
       if (!apiOn) { const char *hk[] = {"X-Deskpet-Token"}; portal.collectHeaders(hk, 1); portal.on("/cmd", HTTP_POST, apiRoute); portal.begin(); apiOn = true; }
     }
@@ -1019,7 +1026,7 @@ void rebuildInfo() {
 void setInfo(bool open) {
   if (open == infoOpen) return;
   infoOpen = open;
-  if (uiMode == UI_MESH && iPnl) {
+  if (uiMode != UI_BOLSILLO && iPnl) {
     if (open) { rebuildInfo(); lv_obj_clear_flag(iPnl, LV_OBJ_FLAG_HIDDEN); lv_obj_scroll_to_y(iPnl, 0, LV_ANIM_OFF); }
     lv_anim_t a; lv_anim_init(&a);
     lv_anim_set_var(&a, iPnl); lv_anim_set_exec_cb(&a, animIX);
@@ -1262,8 +1269,47 @@ void renderFrame() {
       a.x1 = dirty.x; a.y1 = dirty.y; a.x2 = dirty.x + dirty.w - 1; a.y2 = dirty.y + dirty.h - 1;
       lv_obj_invalidate_area(faceCanvas, &a);
     }
+  } else if (!panelOpen && !usageOpen && !infoOpen && uiMode == UI_RING) {
+    static RingState rs;
+    static float spinAcc = 0, tAcc = 0;
+    static uint32_t lastMs = 0;
+    static int lastOpa = -1;
+    if (!ringT0) ringT0 = now;
+    float dt = lastMs ? fminf(0.1f, (now - lastMs) / 1000.0f) : 0.033f;
+    lastMs = now;
+    const Pose &P = POSES[e];
+    pose.glow = lerpf(pose.glow, P.glow, 0.08f);
+    float ks = 1 - expf(-dt * 6.0f);  // suavizado independiente de los cuadros por segundo
+    bool think = thinkingNow && !speakingNow;
+    rs.listen = lerpf(rs.listen, listening ? 1.0f : 0.0f, ks);
+    rs.speak = lerpf(rs.speak, speakingNow ? 1.0f : 0.0f, ks);
+    rs.think = lerpf(rs.think, think ? 1.0f : 0.0f, ks);
+    rs.sleep = lerpf(rs.sleep, pet.asleep ? 1.0f : 0.0f, ks * 0.5f);
+    float lvl = listening ? micLevel : (speakingNow ? spkLevel : 0.0f);
+    rs.level = lerpf(rs.level, lvl, 1 - expf(-dt * 14.0f));
+    float accT = fmaxf(P.accent, fmaxf(rs.listen * 0.85f, rs.speak * (0.35f + 0.5f * rs.level)));
+    rs.accent = lerpf(rs.accent, accT, ks);
+    rs.glow = pose.glow;
+    float spd = 0.16f + 1.5f * rs.think + 0.25f * (rs.listen + rs.speak);
+    spinAcc = fmodf(spinAcc + spd * dt, RING_TAU);
+    tAcc = fmodf(tAcc + dt, 7200.0f);
+    rs.spin = spinAcc; rs.t = tAcc;
+    uint32_t el = now - ringT0;
+    rs.form = clamp01(((float)el - 250.0f) / 2600.0f);
+    // el movimiento de la placa (giroscopio) mueve y deforma el anillo, con la inercia ya calculada en handleImu
+    rs.cx = jX / (float)SW + lookX * 0.012f;
+    rs.cy = jY / (float)SH + lookY * 0.012f;
+    rs.sx = 1 - fabsf(jYaw) * 0.5f; rs.sy = 1 - fabsf(jPitch) * 0.5f; rs.roll = jRoll * 1.6f;
+    ringPaint(fb, rs);
+    drawOverlays(now);
+    lv_obj_invalidate(faceCanvas);
+    // el nombre aparece cuando se forma el anillo y se desvanece solo
+    float a = 0;
+    if (el > 1100 && el < 5200) a = el < 2000 ? (el - 1100) / 900.0f : (el > 4200 ? (5200 - el) / 1000.0f : 1.0f);
+    int opa = (int)(255 * clamp01(a));
+    if (opa != lastOpa) { lv_obj_set_style_text_opa(lblBrand, (lv_opa_t)opa, 0); lastOpa = opa; }
   } else if (!panelOpen && !usageOpen && !infoOpen) { drawSilhouette(e, now); drawOverlays(now); lv_obj_invalidate(faceCanvas); }
-  if (infoOpen && uiMode == UI_MESH && infoN != infoShown) rebuildInfo();
+  if (infoOpen && uiMode != UI_BOLSILLO && infoN != infoShown) rebuildInfo();
   updateUsage();
   tRender = micros() - t0; frames++;
   bool showSub = now < subUntil && !listening && !speakingNow;
@@ -1276,7 +1322,7 @@ void renderFrame() {
 // ---------------------------------------------------------------- consola de comandos (serie y API para el agente)
 void bleStart() {
   if (bleOn) return;
-  NimBLEDevice::init("Deskpet");
+  NimBLEDevice::init("AI Square");
   NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
   adv->setScanResponse(true);
   adv->start();
@@ -1335,7 +1381,7 @@ String runCmd(String l, bool remote) {
     return o + fmt("%d redes guardadas", (int)netCount);
   }
   if (w == "ble") {
-    if (arg == "on") { bleStart(); return "Bluetooth activado (visible como Deskpet)"; }
+    if (arg == "on") { bleStart(); return "Bluetooth activado (visible como AI Square)"; }
     if (arg == "off") { bleStop(); return "Bluetooth apagado"; }
     return bleOn ? "Bluetooth activo" : "Bluetooth apagado";
   }
@@ -1372,8 +1418,12 @@ String runCmd(String l, bool remote) {
   if (w == "say") { say(arg); return "OK"; }
   if (w == "ask") { wake(); askBrain("talk", arg); return "OK"; }
   if (w == "ui") {
-    if (arg == "mesh" || arg == "bolsillo") { uiMode = arg == "mesh" ? UI_MESH : UI_BOLSILLO; prefs.putString("ui", arg); applyUiChrome(); return String("OK ui ") + arg; }
-    return uiMode == UI_MESH ? String("ui mesh") : String("ui bolsillo");
+    if (arg == "ring" || arg == "mesh" || arg == "bolsillo") {
+      uiMode = arg == "ring" ? UI_RING : (arg == "mesh" ? UI_MESH : UI_BOLSILLO);
+      if (uiMode == UI_RING) ringT0 = 0;  // vuelve a formarse el anillo
+      prefs.putString("ui", arg); applyUiChrome(); return String("OK ui ") + arg;
+    }
+    return uiMode == UI_RING ? String("ui ring") : (uiMode == UI_MESH ? String("ui mesh") : String("ui bolsillo"));
   }
   if (w == "info") {
     if (arg == "abrir" || arg == "cerrar") { setInfo(arg == "abrir"); return infoOpen ? "info abierta" : "info cerrada"; }
@@ -1388,6 +1438,7 @@ String runCmd(String l, bool remote) {
   if (w == "uso") { setUsage(arg != "cerrar"); return usageOpen ? "uso abierto" : "uso cerrado"; }
   if (w == "scroll") { lv_obj_scroll_to_y(pnl, arg.toInt(), LV_ANIM_OFF); return "OK"; }
   if (w == "suspender") { suspendWanted = true; return "suspendiendo (se reactiva con el boton del medio)"; }
+  if (w == "anillo") return fmt("anillo: particulas %lu us | color %lu us | total %lu us", (unsigned long)ringUs[0], (unsigned long)ringUs[1], (unsigned long)ringUs[2]);
   if (w == "fps") { static uint32_t lf = 0, lm = 0; uint32_t n = millis(); String o = fmt("fps %.1f | render %lu us | pantalla %lu us", (frames - lf) * 1000.0f / max(1UL, (unsigned long)(n - lm)), (unsigned long)tRender, (unsigned long)tLvgl); lf = frames; lm = n; return o; }
   if (w == "listen1") { listening = true; return "OK"; } if (w == "listen0") { listening = false; return "OK"; }
   if (w == "speak1") { speakingNow = true; spkLevel = 0.6f; return "OK"; } if (w == "speak0") { speakingNow = false; spkLevel = 0; return "OK"; }
@@ -1461,8 +1512,8 @@ void setup() {
   lv_indev_drv_register(&indevDrv);
   buildUI();
   {
-    String uiPref = prefs.getString("ui", "mesh");
-    uiMode = uiPref == "mesh" ? UI_MESH : UI_BOLSILLO;
+    String uiPref = prefs.getString("ui", "ring");
+    uiMode = uiPref == "mesh" ? UI_MESH : (uiPref == "bolsillo" ? UI_BOLSILLO : UI_RING);
   }
   applyUiChrome();
   applyBrightness();
@@ -1475,7 +1526,7 @@ void setup() {
   Serial.printf("Touch %s, IMU %s, Audio %s, PSRAM %s\n", touchOk ? "OK" : "FAIL", imuOk ? "OK" : "FAIL", aok ? "OK" : "FAIL", recBuf ? "OK" : "FAIL");
 
   cfgBridge = prefs.getString("bridge", ""); cfgToken = prefs.getString("token", "");
-  WiFi.mode(WIFI_STA); WiFi.setHostname("deskpet-pet");
+  WiFi.mode(WIFI_STA); WiFi.setHostname("ai-square");
   loadNets();
   xTaskCreatePinnedToCore(netTask, "net", 16384, nullptr, 1, nullptr, 0);
   lastInteraction = millis(); wakeUntil = millis() + 60000;
