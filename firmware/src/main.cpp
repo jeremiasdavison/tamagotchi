@@ -19,6 +19,7 @@
 #include "bolsillo.h"
 #include "ca_roots.h"
 #include "hid.h"
+#include "ota.h"
 #include <WiFiClientSecure.h>
 #include <NimBLEDevice.h>
 #include "ble_dictado.h"
@@ -1137,6 +1138,7 @@ void netTask(void *) {
     if (WiFi.getMode() == WIFI_OFF) { WiFi.mode(WIFI_STA); WiFi.setHostname("ai-square"); lastTry = 0; }
     if (pollNow) { pollNow = false; lastPoll = 0; lastInfo = 0; }
     if (portalOn || apiOn) portal.handleClient();
+    if (otaBusy) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }  // bajando firmware: la red es de OTA
     if (listenWanted) {
       listenWanted = false;
       size_t n = 0;
@@ -1579,7 +1581,7 @@ void petTick() {
   if (wasAsleep != pet.asleep) applyBrightness();
   {
     uint32_t idle = now - lastInteraction;
-    bool busy = mouseMode || speakingNow || thinkingNow || listening || ctlOpen || panelOpen || infoOpen || now < wakeUntil;
+    bool busy = otaBusy || otaInTrial() || mouseMode || speakingNow || thinkingNow || listening || ctlOpen || panelOpen || infoOpen || now < wakeUntil;
     Pw want = busy ? PW_ACTIVE : idle < 60000UL ? PW_ACTIVE : !pet.asleep ? PW_IDLE : PW_DIM;
     if (want == PW_DIM && (!charging || forceOff) && idle > (night ? 240000UL : 480000UL)) want = PW_OFF;
     applyPower(want);
@@ -1715,7 +1717,7 @@ String fmt(const char *f, ...) {
 const char *HELP =
   "modo mouse|normal | mouse [sens <n>|invx|invy] | status | info | wifi | scan | wifilist | ble on|off | dictado on|off | blescan [seg] | sensores | imu | bateria | temp | memoria |"
   " vol <0-100> | volup | voldown | brillo <0-100> | mic on|off | ui mesh|bolsillo | info abrir|cerrar | expr <idle|happy|curious|thinking|sleepy|sleep|sad|angry|surprised|love|dizzy> |"
-  " say <texto> | panel abrir|cerrar | beep [hz] [ms] | control abrir|cerrar | hoy abrir|cerrar | modelo [nombre] | dormir | despertar | suspender | fps | reiniciar";
+  " actualizar [instalar <codigo>|estado|revertir] | say <texto> | panel abrir|cerrar | beep [hz] [ms] | control abrir|cerrar | hoy abrir|cerrar | modelo [nombre] | dormir | despertar | suspender | fps | reiniciar";
 
 // remote=true: viene del agente de IA (no puede tocar redes guardadas, token ni puerto del bridge)
 String runCmd(String l, bool remote) {
@@ -1731,6 +1733,7 @@ String runCmd(String l, bool remote) {
     String s = tab >= 0 ? arg.substring(0, tab) : arg, p = tab >= 0 ? arg.substring(tab + 1) : "";
     return addNet(s, p) ? "OK wifiadd " + s : "ERR wifiadd " + s;
   }
+  if (w == "actualizar" || w == "update") return otaCommand(arg, remote);
   if (w == "wificlear") { prefs.putString("nets", "[]"); netCount = 0; return "OK wificlear"; }
   if (w == "bridge") { cfgBridge = arg; prefs.putString("bridge", cfgBridge); return "OK bridge=" + cfgBridge; }
   if (w == "token") { cfgToken = arg; prefs.putString("token", cfgToken); return "OK token"; }
@@ -1881,7 +1884,13 @@ void apiRoute() {
 }
 
 // ---------------------------------------------------------------- setup / loop
+static void otaSay(const char *m) {
+  portENTER_CRITICAL(&mux); resReply = m; resExpr = "thinking"; resHasAudio = false; resReady = true; portEXIT_CRITICAL(&mux);
+}
+
 void setup() {
+  otaNotify = otaSay;
+  otaBegin(FW_VERSION);   // lo primero: si esta version arranca a prueba, el watchdog ya la vigila
   pinMode(BAT_HOLD, OUTPUT); digitalWrite(BAT_HOLD, HIGH); gpio_hold_dis((gpio_num_t)BAT_HOLD);
   if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0) rtc_gpio_deinit((gpio_num_t)BTN_DOWN);
   pinMode(CHG_PIN, INPUT_PULLUP);
@@ -1942,6 +1951,7 @@ void loop() {
   if (suspendWanted) enterSuspend();
   handleSerial();
   handleApi();
+  otaLoop(wifiOk, bridgeOk, frames > 45);
   handleTouch();
   handleButtons();
   handleImu();
