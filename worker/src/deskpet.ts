@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { dayWindow, parseAgenda } from "./agenda";
 import { unwrapMcp } from "./mcp";
+import { VAULT_TOOLS, ejecutarHerramienta } from "./vault";
 import { cardFromLegacySay, json, shapePoll, type Card } from "./contract";
 import { cronPlan, cursorCard, shouldFetchLatestMail, type CronState } from "./proactive";
 import { completeTurn, hashText, MODELS, parseTurn, pcm16ToWav, pickProvider, polishPcm, SYSTEM, VOICE, type Provider, type Turn } from "./voice";
@@ -147,7 +148,11 @@ export class DeskpetHub extends DurableObject<Env> {
     const user = `[ahora: ${now}]\n${question}`;
     const provider = this.provider();
     if (provider) {
-      const turn = await completeTurn(fetch, provider, this.history(), user);
+      const usaVault = Boolean(this.env.COMPOSIO_API_KEY) && this.meta("privado") !== "1" && !this.offSet().has("vault");
+      const tools = usaVault
+        ? { specs: VAULT_TOOLS, run: (name: string, args: Record<string, unknown>) => ejecutarHerramienta((slug, a) => this.composio(slug, a), name, args) }
+        : undefined;
+      const turn = await completeTurn(fetch, provider, this.history(), user, tools);
       this.remember(user, turn.reply);
       return turn;
     }
@@ -212,6 +217,7 @@ export class DeskpetHub extends DurableObject<Env> {
 
   /** Avisos que se pueden silenciar desde el panel de la placa. Acá no hay herramientas: el cerebro solo conversa. */
   private static readonly AVISOS = [
+    { id: "vault", n: "Vault", d: "tus notas en GitHub" },
     { id: "gmail", n: "Gmail", d: "avisos de mail" },
     { id: "granola", n: "Granola", d: "avisos de reuniones" },
     { id: "cursor", n: "Cursor", d: "avisos del agente" },

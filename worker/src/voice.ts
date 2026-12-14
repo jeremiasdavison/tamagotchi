@@ -92,7 +92,8 @@ Hablas en español neutro y formal, con trato de usted, claro y preciso, sin mod
 Responde SOLO un JSON {"reply":"...","expression":"happy"}.
 reply es lo que se dice en voz alta porque la persona acaba de preguntar. Una o dos oraciones, menos de 200 caracteres, sin markdown.
 expression es una de: ${EXPRESSIONS.join(", ")}.
-No anuncies mails, calendario ni agentes por tu cuenta: eso llega mudo a la pantalla.`;
+No anuncies mails, calendario ni agentes por tu cuenta: eso llega mudo a la pantalla.
+Tienes el vault de notas de Jeremías (en GitHub): guardar_en_vault para anotar (sin ruta va al Daily Report de hoy), leer_vault y buscar_en_vault para consultar. Guarda solo cuando te lo pida y confirma en una frase breve. Si una herramienta devuelve un error, díselo con sencillez.`;
 
 /** Huella corta del texto: sirve para detectar que cambió el prompt y descartar la charla anterior. */
 export function hashText(text: string): string {
@@ -121,24 +122,43 @@ export function parseTurn(input: unknown): Turn {
   return { reply: reply || "No te entendí.", expression: "curious" };
 }
 
+export interface ToolRunner {
+  specs: unknown[];
+  run: (name: string, args: Record<string, unknown>) => Promise<string>;
+}
+
 export async function completeTurn(
   fetcher: typeof fetch,
   provider: Provider,
   history: { role: string; content: string }[],
   user: string,
+  tools?: ToolRunner,
 ): Promise<Turn> {
-  const res = await fetcher(`${provider.base}/v1/chat/completions`, {
-    method: "POST",
-    headers: { authorization: `Bearer ${provider.key}`, "content-type": "application/json" },
-    body: JSON.stringify({
-      model: provider.model,
-      messages: [{ role: "system", content: SYSTEM }, ...history, { role: "user", content: user }],
-      response_format: { type: "json_object" },
-      // gpt-5.x: sin razonamiento extra, es lo más rápido y barato para respuestas cortas
-      ...(provider.name === "openai" && provider.model.startsWith("gpt-5") ? { reasoning_effort: "none" } : {}),
-    }),
-  });
-  if (!res.ok) throw new Error(`llm ${res.status}: ${(await res.text()).slice(0, 240)}`);
-  const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
-  return parseTurn(data.choices?.[0]?.message?.content || "");
+  const messages: any[] = [{ role: "system", content: SYSTEM }, ...history, { role: "user", content: user }];
+  for (let ronda = 0; ronda < 5; ronda++) {
+    const res = await fetcher(`${provider.base}/v1/chat/completions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${provider.key}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: provider.model,
+        messages,
+        response_format: { type: "json_object" },
+        ...(tools && ronda < 4 ? { tools: tools.specs } : {}),
+        // gpt-5.x: sin razonamiento extra, es lo más rápido y barato para respuestas cortas
+        ...(provider.name === "openai" && provider.model.startsWith("gpt-5") ? { reasoning_effort: "none" } : {}),
+      }),
+    });
+    if (!res.ok) throw new Error(`llm ${res.status}: ${(await res.text()).slice(0, 240)}`);
+    const data = (await res.json()) as { choices?: { message?: { content?: string; tool_calls?: { id: string; function: { name: string; arguments: string } }[] } }[] };
+    const msg = data.choices?.[0]?.message;
+    const calls = msg?.tool_calls || [];
+    if (!tools || !calls.length) return parseTurn(msg?.content || "");
+    messages.push({ role: "assistant", content: msg?.content || null, tool_calls: calls.map((c) => ({ id: c.id, type: "function", function: c.function })) });
+    for (const c of calls) {
+      let args: Record<string, unknown> = {};
+      try { args = JSON.parse(c.function.arguments || "{}"); } catch { /* argumentos rotos: la herramienta responderá el error */ }
+      messages.push({ role: "tool", tool_call_id: c.id, content: (await tools.run(c.function.name, args)).slice(0, 6000) });
+    }
+  }
+  return { reply: "No pude terminar eso.", expression: "sad" };
 }
