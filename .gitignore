@@ -13,3 +13,5 @@ firmware/.pio/
 .DS_Store
 # muestras de audio generadas (contienen datos personales)
 muestras_voz/
+tools/.dictado_device
+.venv-dictado/
