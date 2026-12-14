@@ -20,6 +20,7 @@
 #include "ca_roots.h"
 #include <WiFiClientSecure.h>
 #include <NimBLEDevice.h>
+#include "ble_dictado.h"
 #include <stdarg.h>
 #include <driver/rtc_io.h>
 #include <esp_sleep.h>
@@ -145,6 +146,7 @@ String resReply, resExpr; volatile bool resReady = false, resHasAudio = false;
 float resDH = 0, resDE = 0, resDM = 0; bool resSleep = false, resWake = false;
 int16_t *recBuf = nullptr;
 const size_t REC_MAX = 16000 * 12;
+const size_t DICT_MAX = 16000 * 60;  // dictado por Bluetooth: hasta un minuto
 int batteryPct = -1; bool charging = false;
 
 // texto para fuentes LVGL (sin tildes)
@@ -1093,10 +1095,16 @@ void netTask(void *) {
       listenWanted = false;
       size_t n = 0;
       listenStart = lastLoud = millis(); heardVoice = false;
-      if (audioReady() && recBuf) { listening = true; n = audioRecord(recBuf, REC_MAX, keepListening); listening = false; }
+      bool dictando = dictActivo();
+      if (audioReady() && recBuf) { listening = true; n = audioRecord(recBuf, dictando ? DICT_MAX : REC_MAX, keepListening); listening = false; }
       listenHeld = false;
       if (!audioReady()) fail("No tengo microfono andando.");
       else if (n < 16000 / 3 || (tapMode && !heardVoice)) { /* nada */ }
+      else if (dictando) {
+        thinkingNow = true;
+        if (!dictEnviar(recBuf, n)) fail("No pude mandar el audio a la PC.");
+        thinkingNow = false;
+      }
       else if (!wifiOk) fail("Sin WiFi no puedo escucharte.");
       else {
         thinkingNow = true;
@@ -1110,11 +1118,12 @@ void netTask(void *) {
     if (WiFi.status() != WL_CONNECTED) {
       wifiOk = false; bridgeOk = false;
       if (mdnsUp) { MDNS.end(); mdnsUp = false; }
-      if (millis() - lastTry > (portalOn ? 30000UL : 6000UL) && !listenHeld) {
+      if (millis() - lastTry > (portalOn ? 30000UL : 6000UL) && !listenHeld && !dictActivo()) {
         lastTry = millis();
         if (netCount > 0) wifiMulti.run(9000);
       }
-      if (!portalOn && (netCount == 0 || millis() - offlineSince > 90000UL)) startPortal();
+      if (portalOn && dictActivo()) stopPortal();
+      if (!portalOn && !dictActivo() && (netCount == 0 || millis() - offlineSince > 90000UL)) startPortal();
       vTaskDelay(pdMS_TO_TICKS(20));
       continue;
     }
@@ -1543,17 +1552,18 @@ void bleStart() {
   NimBLEDevice::init("AI Square");
   NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
   adv->setScanResponse(true);
+  if (prefs.getBool("dict", false)) dictSetup();
   adv->start();
   bleOn = true;
 }
-void bleStop() { if (!bleOn) return; NimBLEDevice::getAdvertising()->stop(); NimBLEDevice::deinit(true); bleOn = false; }
+void bleStop() { if (!bleOn) return; NimBLEDevice::getAdvertising()->stop(); NimBLEDevice::deinit(true); dictReset(); bleOn = false; }
 
 String fmt(const char *f, ...) {
   char b[600]; va_list ap; va_start(ap, f); vsnprintf(b, sizeof b, f, ap); va_end(ap); return String(b);
 }
 
 const char *HELP =
-  "status | info | wifi | scan | wifilist | ble on|off | blescan [seg] | sensores | imu | bateria | temp | memoria |"
+  "status | info | wifi | scan | wifilist | ble on|off | dictado on|off | blescan [seg] | sensores | imu | bateria | temp | memoria |"
   " vol <0-100> | volup | voldown | brillo <0-100> | mic on|off | ui mesh|bolsillo | info abrir|cerrar | expr <idle|happy|curious|thinking|sleepy|sleep|sad|angry|surprised|love|dizzy> |"
   " say <texto> | panel abrir|cerrar | beep [hz] [ms] | uso abrir|cerrar | modelo [nombre] | dormir | despertar | suspender | fps | reiniciar";
 
@@ -1592,6 +1602,10 @@ String runCmd(String l, bool remote) {
       o += fmt("  %-28s %4d dBm  canal %2d  %s\n", WiFi.SSID(i).length() ? WiFi.SSID(i).c_str() : "(oculta)", WiFi.RSSI(i), WiFi.channel(i), WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? "abierta" : "protegida");
     WiFi.scanDelete();
     return o;
+  }
+  if (w == "dictado") {
+    if (arg == "on" || arg == "off") { prefs.putBool("dict", arg == "on"); bleStop(); if (arg == "on") bleStart(); }
+    return String("dictado ") + (prefs.getBool("dict", false) ? "on" : "off") + (dictActivo() ? " | PC conectada" : " | sin PC");
   }
   if (w == "wifilist") {
     JsonDocument d; deserializeJson(d, prefs.getString("nets", "[]"));
@@ -1744,12 +1758,13 @@ void setup() {
   tpInit(); imuInit();
   bool aok = audioInit();
   if (aok) audioSetVolume(volume);
-  recBuf = (int16_t *)ps_malloc(REC_MAX * 2);
+  recBuf = (int16_t *)ps_malloc(DICT_MAX * 2);
   Serial.printf("Touch %s, IMU %s, Audio %s, PSRAM %s\n", touchOk ? "OK" : "FAIL", imuOk ? "OK" : "FAIL", aok ? "OK" : "FAIL", recBuf ? "OK" : "FAIL");
 
   cfgBridge = prefs.getString("bridge", ""); cfgToken = prefs.getString("token", "");
   WiFi.mode(WIFI_STA); WiFi.setHostname("ai-square");
   loadNets();
+  if (prefs.getBool("dict", false)) bleStart();
   xTaskCreatePinnedToCore(netTask, "net", 16384, nullptr, 1, nullptr, 0);
   lastInteraction = millis(); wakeUntil = millis() + 60000;
   react(E_SLEEP, 1200);
@@ -1767,6 +1782,7 @@ void loop() {
   handleImu();
   petTick();
   consumeBrain();
+  { String t; if (dictTexto(t)) say(t); }
   static uint32_t lastFrame = 0;
   uint32_t now = millis();
   if (!screenOff && now - lastFrame >= frameMs) { lastFrame = now; renderFrame(); }
