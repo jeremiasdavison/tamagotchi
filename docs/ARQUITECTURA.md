@@ -107,13 +107,15 @@ En esta corrida: **32 tests, ok**. La sesión simulada fue: toque → `pat` / ca
 
 ## Energía
 
-`powerTick` (una vez por segundo, dentro de `petTick`) elige un estado según el uso y `applyPower` ajusta todo junto:
+`petTick` (una vez por segundo) elige un estado según el uso y `applyPower` ajusta todo junto:
 
-| Estado | Cuándo | CPU | Cuadro | IMU | `/poll` | Pantalla |
-|---|---|---|---|---|---|---|
-| activa | uso reciente (< 60 s), hablando, paneles abiertos | 240 MHz | 33 ms | 10 ms | 15 s | brillo elegido |
-| reposo | 60 s sin uso | 160 MHz | 66 ms | 20 ms | 30 s | brillo elegido |
-| tenue | 5 min sin uso (2 de noche) | 80 MHz | 125 ms | 40 ms | 60 s | 4 % |
-| apagada | 10 min sin uso (5 de noche), solo con batería | 80 MHz | sin render | 50 ms | 90 s | 0 %; un toque sostenido, botón o sacudida la prende |
+| Estado | Cuándo | CPU | Pantalla | IMU | Red |
+|---|---|---|---|---|---|
+| activa | uso reciente (< 60 s), hablando, paneles abiertos | 240 MHz | brillo elegido, 33 ms por cuadro | 10 ms | `/poll` cada 15 s |
+| reposo corto | 60 s sin uso | 160 MHz | brillo elegido, 66 ms por cuadro | 20 ms | `/poll` cada 30 s |
+| reposo | 2 min sin uso (1 de noche) | 80 MHz | brillo mínimo, fondo quieto (se dibuja una vez y no se vuelve a enviar) | 60 ms | ninguna consulta |
+| apagada | 8 min sin uso (4 de noche), solo con batería | 80 MHz | apagada | 80 ms | radio WiFi apagada |
 
-Además `WiFi.setSleep(WIFI_PS_MAX_MODEM)`. El comando serial `energia` muestra el estado y por qué la placa sigue "ocupada".
+Al despertar (toque, botón o sacudida) vuelve a 240 MHz, reconecta si hacía falta y consulta enseguida. Con el cable
+(cargando) nunca se apaga la pantalla ni la radio. WiFi usa `WIFI_PS_MAX_MODEM`. Diagnóstico por serial:
+`energia` (estado y por qué sigue "ocupada"), `inactivo <seg>` (simula tiempo sin uso), `apagar` (simula batería y 15 min).

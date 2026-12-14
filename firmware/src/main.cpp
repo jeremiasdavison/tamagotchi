@@ -44,7 +44,7 @@
 #define QMI_ADDR 0x6B
 #define SW 240
 #define SH 240
-#define FW_VERSION "6.0"
+#define FW_VERSION "6.1"
 
 Arduino_DataBus *bus = new Arduino_ESP32SPI(LCD_DC, LCD_CS, LCD_SCK, LCD_MOSI, GFX_NOT_DEFINED);
 Arduino_GFX *panel = new Arduino_ST7789(bus, LCD_RST, 0, true, SW, SH);
@@ -115,7 +115,8 @@ String ctlJson, agendaJson, ctlOut[4]; volatile int ctlOutN = 0;
 enum Pw { PW_ACTIVE, PW_IDLE, PW_DIM, PW_OFF };
 Pw pw = PW_ACTIVE; bool screenOff = false;
 volatile uint32_t pollMs = 15000, infoMs = 60000;
-uint32_t frameMs = 33, imuMs = 10, touchMs = 0;
+uint32_t frameMs = 33, imuMs = 10, dimSince = 0;
+volatile bool pollNow = false, wifiSleep = false; bool forceOff = false;  // forceOff: solo diagnóstico, simula batería  // pollNow: al salir del reposo, consultar enseguida; wifiSleep: radio apagada con la pantalla
 
 // ---------------------------------------------------------------- red / cerebro / voz
 WiFiMulti wifiMulti;
@@ -532,7 +533,7 @@ lv_obj_t *sliderRow(lv_obj_t *parent, const char *icon, int val, lv_event_cb_t c
   lv_obj_add_event_cb(s, cb, LV_EVENT_VALUE_CHANGED, nullptr);
   return s;
 }
-void applyBrightness() { ledcWrite(0, screenOff ? 0 : (pet.asleep ? 40 : map(constrain(brightness, 5, 100), 0, 100, 0, 1023))); }
+void applyBrightness() { ledcWrite(0, screenOff ? 0 : (pet.asleep ? 10 : map(constrain(brightness, 5, 100), 0, 100, 0, 1023))); }
 void onVol(lv_event_t *e) { volume = lv_slider_get_value(lv_event_get_target(e)); audioSetVolume(volume); prefs.putInt("vol", volume); }
 void onBri(lv_event_t *e) { brightness = lv_slider_get_value(lv_event_get_target(e)); applyBrightness(); prefs.putInt("bri", brightness); }
 
@@ -1088,6 +1089,13 @@ void netTask(void *) {
   uint32_t lastTry = 0, lastPoll = 0, lastInfo = 0, offlineSince = millis();
   bool mdnsUp = false;
   for (;;) {
+    if (wifiSleep) {  // pantalla apagada con batería: la radio duerme del todo; al despertar vuelve sola
+      if (WiFi.getMode() != WIFI_OFF) { if (mdnsUp) { MDNS.end(); mdnsUp = false; } WiFi.disconnect(true, false); WiFi.mode(WIFI_OFF); wifiOk = false; bridgeOk = false; }
+      offlineSince = millis(); vTaskDelay(pdMS_TO_TICKS(250));
+      continue;
+    }
+    if (WiFi.getMode() == WIFI_OFF) { WiFi.mode(WIFI_STA); WiFi.setHostname("ai-square"); lastTry = 0; }
+    if (pollNow) { pollNow = false; lastPoll = 0; lastInfo = 0; }
     if (portalOn || apiOn) portal.handleClient();
     if (listenWanted) {
       listenWanted = false;
@@ -1163,7 +1171,7 @@ void netTask(void *) {
       JsonDocument d;
       if (bridgeCall("POST", "/config", (const uint8_t *)body.c_str(), body.length(), "application/json", "", d, 8000)) brainModel = d["modelo"] | brainModel;
       lastInfo = millis();
-    } else if ((lastInfo == 0 || millis() - lastInfo > infoMs) && !listenHeld) {
+    } else if (infoMs && (lastInfo == 0 || millis() - lastInfo > infoMs) && !listenHeld) {
       lastInfo = millis();
       JsonDocument d;
       if (bridgeCall("GET", "/", nullptr, 0, nullptr, "", d, 5000)) {
@@ -1174,7 +1182,7 @@ void netTask(void *) {
         int tools = d["herramientas_composio"] | 0;
         brainInfo = String((d["voz"] | false) ? "voz ok" : "sin voz") + (tools ? " - " + String(tools) + " apps" : "");
       }
-    } else if (millis() - lastPoll > pollMs && !listenHeld) {
+    } else if (pollMs && millis() - lastPoll > pollMs && !listenHeld) {
       lastPoll = millis();
       JsonDocument d;
       if (bridgeCall("GET", "/poll", nullptr, 0, nullptr, "", d, 30000)) deliver(d, true);
@@ -1195,17 +1203,22 @@ void askBrain(const char *event, const String &text) {
 // tenue = pantalla en 4 %; apagada = sin pantalla (se despierta con toque, botón o sacudida)
 void applyPower(Pw p) {
   if (p == pw) return;
+  bool wasQuiet = pw >= PW_DIM;
   pw = p;
   screenOff = (p == PW_OFF);
   switch (p) {
-    case PW_ACTIVE: frameMs = 33;  imuMs = 10; pollMs = 15000; infoMs = 60000;  setCpuFrequencyMhz(240); break;
+    case PW_ACTIVE: frameMs = 33;  imuMs = 10; pollMs = 15000; infoMs = 60000; setCpuFrequencyMhz(240); break;
     case PW_IDLE:   frameMs = 66;  imuMs = 20; pollMs = 30000; infoMs = 120000; setCpuFrequencyMhz(160); break;
-    case PW_DIM:    frameMs = 125; imuMs = 40; pollMs = 60000; infoMs = 300000; setCpuFrequencyMhz(80);  break;
-    case PW_OFF:    frameMs = 250; imuMs = 50; pollMs = 90000; infoMs = 300000; setCpuFrequencyMhz(80);  break;
+    // reposo: fondo quieto (se dibuja una vez y se congela), brillo mínimo y cero consultas a la red
+    case PW_DIM:    frameMs = 125; imuMs = 60; pollMs = 0; infoMs = 0; dimSince = millis(); setCpuFrequencyMhz(80); break;
+    // apagada: además se apaga la radio WiFi (se reconecta al despertar); cargando o configurando la red, la radio queda
+    case PW_OFF:    frameMs = 250; imuMs = 80; pollMs = 0; infoMs = 0; setCpuFrequencyMhz(80); break;
   }
+  wifiSleep = (p == PW_OFF) && (!charging || forceOff) && !portalOn;
+  if (wasQuiet && p < PW_DIM) pollNow = true;
   applyBrightness();
 }
-void wake() { lastInteraction = millis(); if (pet.asleep) { pet.asleep = false; react(E_SURPRISED, 1200); } applyPower(PW_ACTIVE); applyBrightness(); wakeUntil = millis() + 90000; }
+void wake() { forceOff = false; lastInteraction = millis(); if (pet.asleep) { pet.asleep = false; react(E_SURPRISED, 1200); } applyPower(PW_ACTIVE); applyBrightness(); wakeUntil = millis() + 90000; }
 static void animIX(void *obj, int32_t v) { lv_obj_set_x((lv_obj_t *)obj, v); }
 static void animIDone(lv_anim_t *a) { if (!infoOpen) lv_obj_add_flag(iPnl, LV_OBJ_FLAG_HIDDEN); }
 int infoShown = -1;
@@ -1420,22 +1433,25 @@ void petTick() {
   struct tm t; bool night = timeOk && getLocalTime(&t, 0) && (t.tm_hour >= 23 || t.tm_hour < 7);
   bool wasAsleep = pet.asleep;
   // reposo: pantalla tenue tras 5 min sin uso (2 min de noche); cualquier toque la despierta
-  if (!pet.asleep && now > wakeUntil && now - lastInteraction > (night ? 120000UL : 300000UL) && !speakingNow && !thinkingNow) pet.asleep = true;
+  if (!pet.asleep && now > wakeUntil && now - lastInteraction > (night ? 60000UL : 120000UL) && !speakingNow && !thinkingNow) pet.asleep = true;
   if (wasAsleep != pet.asleep) applyBrightness();
   {
     uint32_t idle = now - lastInteraction;
     bool busy = speakingNow || thinkingNow || listening || ctlOpen || panelOpen || infoOpen || now < wakeUntil;
     Pw want = busy ? PW_ACTIVE : idle < 60000UL ? PW_ACTIVE : !pet.asleep ? PW_IDLE : PW_DIM;
-    if (want == PW_DIM && !charging && idle > (night ? 300000UL : 600000UL)) want = PW_OFF;
+    if (want == PW_DIM && (!charging || forceOff) && idle > (night ? 240000UL : 480000UL)) want = PW_OFF;
     applyPower(want);
   }
   baseExpr = pet.asleep ? E_SLEEP : E_IDLE;
-  uint32_t mv = analogReadMilliVolts(BAT_ADC) * 3;
   charging = digitalRead(CHG_PIN) == LOW;
+  static uint32_t lastSlow = 0;
+  if (pw >= PW_DIM && now - lastSlow < 30000) return;  // en reposo el reloj y la batería se refrescan cada 30 s
+  lastSlow = now;
+  uint32_t mv = analogReadMilliVolts(BAT_ADC) * 3;
   batteryPct = mv > 2500 ? constrain(map(mv, 3400, 4150, 0, 100), 0, 100) : -1;
   char b[16];
-  if (timeOk && getLocalTime(&t, 0)) { snprintf(b, sizeof b, "%02d:%02d", t.tm_hour, t.tm_min); lv_label_set_text(lblTime, b); }
-  if (batteryPct >= 0) { snprintf(b, sizeof b, "%s%d%%", charging ? LV_SYMBOL_CHARGE " " : "", batteryPct); lv_label_set_text(lblBatt, b); }
+  if (timeOk && getLocalTime(&t, 0)) { snprintf(b, sizeof b, "%02d:%02d", t.tm_hour, t.tm_min); if (strcmp(lv_label_get_text(lblTime), b)) lv_label_set_text(lblTime, b); }
+  if (batteryPct >= 0) { snprintf(b, sizeof b, "%s%d%%", charging ? LV_SYMBOL_CHARGE " " : "", batteryPct); if (strcmp(lv_label_get_text(lblBatt), b)) lv_label_set_text(lblBatt, b); }
   if (panelOpen) updatePanel();
   static uint32_t lastU = 0; if (ctlOpen && now - lastU > 20000) { lastU = now; ctlWanted = true; }
   static uint32_t lastA = 0; if (infoOpen && now - lastA > 300000) { lastA = now; agendaWanted = true; }
@@ -1653,7 +1669,9 @@ String runCmd(String l, bool remote) {
   if (w == "despertar" || w == "wake") { wake(); return "despierto"; }
   if (w == "modelo") { if (!arg.length()) return "modelo actual: " + brainModel + " | opciones: " + modelOpts; modelWanted = arg; modelChange = true; brainModel = arg; return "cambiando modelo a " + arg; }
   if (w == "fisica") return fmt("jYaw %.3f jPitch %.3f jRoll %.3f jX %.1f jY %.1f | look %.2f %.2f -> %.2f %.2f | tilt %.2f %.2f | gyro %.1f %.1f %.1f", jYaw, jPitch, jRoll, jX, jY, lookX, lookY, lookTX, lookTY, tiltX, tiltY, gx, gy, gz);
-  if (w == "energia") { static const char *nm[] = {"activa", "reposo", "tenue", "apagada"}; return fmt("energia: %s | cpu %u MHz | cuadro %lu ms | imu %lu ms | poll %lu s | pantalla %s | ram libre %u KB | sin uso %lu s | ocupada: voz=%d pensando=%d escucha=%d paneles=%d%d%d espera=%ld s", nm[pw], getCpuFrequencyMhz(), (unsigned long)frameMs, (unsigned long)imuMs, (unsigned long)pollMs / 1000, screenOff ? "apagada" : "encendida", ESP.getFreeHeap() / 1024, (unsigned long)((millis() - lastInteraction) / 1000), (int)speakingNow, (int)thinkingNow, (int)listening, (int)panelOpen, (int)ctlOpen, (int)infoOpen, (long)(wakeUntil > millis() ? (wakeUntil - millis()) / 1000 : 0)); }
+  if (w == "energia") { static const char *nm[] = {"activa", "reposo", "tenue", "apagada"}; return fmt("energia: %s | cpu %u MHz | cuadro %lu ms | imu %lu ms | poll %lu s | red %s | pantalla %s | ram libre %u KB | sin uso %lu s | ocupada: voz=%d pensando=%d escucha=%d paneles=%d%d%d espera=%ld s", nm[pw], getCpuFrequencyMhz(), (unsigned long)frameMs, (unsigned long)imuMs, (unsigned long)pollMs / 1000, wifiSleep ? "apagada" : (wifiOk ? "ok" : "sin"), screenOff ? "apagada" : "encendida", ESP.getFreeHeap() / 1024, (unsigned long)((millis() - lastInteraction) / 1000), (int)speakingNow, (int)thinkingNow, (int)listening, (int)panelOpen, (int)ctlOpen, (int)infoOpen, (long)(wakeUntil > millis() ? (wakeUntil - millis()) / 1000 : 0)); }
+  if (w == "inactivo") { lastInteraction = millis() - (uint32_t)arg.toInt() * 1000UL; wakeUntil = 0; return "OK simulando " + arg + " s sin uso"; }  // diagnóstico del ahorro
+  if (w == "apagar") { forceOff = true; lastInteraction = millis() - 900000UL; wakeUntil = 0; return "OK simulando bateria y 15 min sin uso"; }
   if (w == "ctljson") { ctlJson = arg; ctlNew = true; return "OK"; }       // diagnóstico: inyecta lo que respondería /control
   if (w == "agendajson") { agendaJson = arg; agendaNew = true; return "OK"; }  // ídem con /agenda
   if (w == "control") { setControl(arg != "cerrar"); return ctlOpen ? "control abierto" : "control cerrado"; }
@@ -1769,7 +1787,8 @@ void loop() {
   consumeBrain();
   static uint32_t lastFrame = 0;
   uint32_t now = millis();
-  if (!screenOff && now - lastFrame >= frameMs) { lastFrame = now; renderFrame(); }
+  bool frozen = pw == PW_DIM && now - dimSince > 2500;  // en reposo el fondo queda quieto: sin render ni envío a la pantalla
+  if (!screenOff && !frozen && now - lastFrame >= frameMs) { lastFrame = now; renderFrame(); }
   uint32_t t1 = micros(); lv_timer_handler(); uint32_t dl = micros() - t1; if (dl > 2000) tLvgl = dl;
-  delay(pw == PW_ACTIVE ? 1 : pw == PW_IDLE ? 6 : 15);
+  delay(pw == PW_ACTIVE ? 1 : pw == PW_IDLE ? 6 : (frozen || screenOff) ? 40 : 15);
 }

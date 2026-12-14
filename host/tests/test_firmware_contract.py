@@ -61,4 +61,11 @@ def test_power_policy_scales_work_down_when_idle():
     assert "WiFi.setSleep(WIFI_PS_MAX_MODEM)" in MAIN
     assert "setCpuFrequencyMhz(80)" in MAIN and "setCpuFrequencyMhz(240)" in MAIN
     assert "frameMs" in MAIN and "imuMs" in MAIN and "pollMs" in MAIN
-    assert "if (!screenOff && now - lastFrame >= frameMs)" in MAIN
+    assert "if (!screenOff && !frozen && now - lastFrame >= frameMs)" in MAIN
+
+
+def test_rest_state_is_static_and_makes_no_requests():
+    assert "bool frozen = pw == PW_DIM" in MAIN and "!frozen" in MAIN
+    assert "pollMs = 0; infoMs = 0" in MAIN and "else if (pollMs && " in MAIN
+    assert "WiFi.mode(WIFI_OFF)" in MAIN and "pollNow" in MAIN
+    assert "wifiSleep = (p == PW_OFF) && (!charging || forceOff)" in MAIN
