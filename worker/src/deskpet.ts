@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { dayWindow, parseAgenda } from "./agenda";
+import { unwrapMcp } from "./mcp";
 import { cardFromLegacySay, json, shapePoll, type Card } from "./contract";
 import { cronPlan, cursorCard, shouldFetchLatestMail, type CronState } from "./proactive";
 import { completeTurn, hashText, MODELS, parseTurn, pcm16ToWav, pickProvider, polishPcm, SYSTEM, VOICE, type Provider, type Turn } from "./voice";
@@ -369,15 +370,30 @@ export class DeskpetHub extends DurableObject<Env> {
     return json(200, { ok: true, speech: false, done });
   }
 
+  // Composio por MCP (la misma clave y URL que usa el bridge del Mac): initialize -> tools/call COMPOSIO_MULTI_EXECUTE_TOOL.
+  // Devuelve lo mismo que daba la API REST: { data, successful, error }.
   private async composio(tool: string, args: Record<string, unknown>): Promise<unknown> {
-    const base = this.env.COMPOSIO_BASE || "https://backend.composio.dev";
-    const res = await fetch(`${base}/api/v3/tools/execute/${tool}`, {
-      method: "POST",
-      headers: { "x-api-key": this.env.COMPOSIO_API_KEY, "content-type": "application/json" },
-      body: JSON.stringify({ user_id: this.env.COMPOSIO_USER_ID || "default", arguments: args }),
-    });
-    if (!res.ok) throw new Error(`composio ${tool} ${res.status}`);
-    return res.json();
+    const url = ((this.env as unknown as { COMPOSIO_MCP_URL?: string }).COMPOSIO_MCP_URL || "https://connect.composio.dev/mcp").trim();
+    const key = this.env.COMPOSIO_API_KEY.trim();
+    const base: Record<string, string> = {
+      authorization: `Bearer ${key}`, "x-consumer-api-key": key,
+      "content-type": "application/json", accept: "application/json, text/event-stream",
+    };
+    const rpc = async (body: unknown, extra: Record<string, string> = {}) => {
+      const res = await fetch(url, { method: "POST", headers: { ...base, ...extra }, body: JSON.stringify(body) });
+      if (!res.ok) throw new Error(`composio ${tool} ${res.status}`);
+      return res;
+    };
+    const init = await rpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "ai-square", version: "1" } } });
+    const sid = init.headers.get("mcp-session-id");
+    const extra: Record<string, string> = sid ? { "mcp-session-id": sid } : {};
+    await init.text();
+    await rpc({ jsonrpc: "2.0", method: "notifications/initialized" }, extra).then((r) => r.text()).catch(() => "");
+    const res = await rpc({
+      jsonrpc: "2.0", id: 2, method: "tools/call",
+      params: { name: "COMPOSIO_MULTI_EXECUTE_TOOL", arguments: { tools: [{ tool_slug: tool, arguments: args }], sync_response_to_workbench: false, thought: "aviso de la placa", current_step: "FETCHING" } },
+    }, extra);
+    return unwrapMcp(await res.text());
   }
 
   private async gmailUnread(): Promise<number | null> {
