@@ -47,7 +47,7 @@
 #define QMI_ADDR 0x6B
 #define SW 240
 #define SH 240
-#define FW_VERSION "6.2"
+#define FW_VERSION "6.3"
 
 Arduino_DataBus *bus = new Arduino_ESP32SPI(LCD_DC, LCD_CS, LCD_SCK, LCD_MOSI, GFX_NOT_DEFINED);
 Arduino_GFX *panel = new Arduino_ST7789(bus, LCD_RST, 0, true, SW, SH);
@@ -121,7 +121,8 @@ enum Pw { PW_ACTIVE, PW_IDLE, PW_DIM, PW_OFF };
 Pw pw = PW_ACTIVE; bool screenOff = false;
 volatile uint32_t pollMs = 15000, infoMs = 60000;
 uint32_t frameMs = 33, imuMs = 10, dimSince = 0;
-volatile bool pollNow = false, wifiSleep = false; bool forceOff = false;  // forceOff: solo diagnóstico, simula batería  // pollNow: al salir del reposo, consultar enseguida; wifiSleep: radio apagada con la pantalla
+volatile bool pollNow = false, wifiSleep = false, wifiPsMax = false;  // wifiPsMax: ahorro máximo de radio (solo en reposo)
+bool forceOff = false;  // forceOff: solo diagnóstico, simula batería  // pollNow: al salir del reposo, consultar enseguida; wifiSleep: radio apagada con la pantalla
 
 // ---------------------------------------------------------------- red / cerebro / voz
 WiFiMulti wifiMulti;
@@ -130,7 +131,9 @@ bool portalOn = false, apiOn = false;
 volatile bool wifiOk = false, bridgeOk = false, timeOk = false;
 volatile int netCount = 0;
 String cfgBridge, cfgToken, discHost; int discPort = 8787;
-WiFiClientSecure *secureClient = nullptr;  // uno nuevo por pedido: reutilizarlo rompe el socket en el core 2.x
+WiFiClientSecure *secureClient = nullptr;  // conexión al Worker abierta (keep-alive): cada TLS nuevo cuesta ~2,5 s
+bool tlsReusado = false;
+HTTPClient httpB;  // uno solo para todos los pedidos al Worker (solo desde netTask): un HTTPClient local cierra la conexión en su destructor  // el pedido en curso va por una conexión ya abierta (si falla, se abre otra y se reintenta)
 bool bridgeHttps = false;
 String bridgeHost, bridgeOrigin;
 int bridgePort = 8787;
@@ -965,6 +968,36 @@ void loadNets() {
   for (JsonArray a : d.as<JsonArray>()) { wifiMulti.addAP(a[0] | "", a[1] | ""); n++; }
   netCount = n;
 }
+// TLS en PSRAM: mbedTLS viene compilado para usar solo RAM interna (~40 KB por conexión) y con el Bluetooth prendido
+// quedaban 11 KB: las conexiones al cerebro fallaban (-1). Los bloques grandes van a PSRAM; los chicos siguen en interna.
+extern "C" int mbedtls_platform_set_calloc_free(void *(*)(size_t, size_t), void (*)(void *));
+static void *tlsCalloc(size_t n, size_t sz) {
+  size_t t = n * sz;
+  void *p = t >= 512 ? heap_caps_calloc(n, sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) : nullptr;
+  return p ? p : heap_caps_calloc(n, sz, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
+String passFor(const String &ssid) {  // clave guardada de una red (vacía si no está)
+  JsonDocument d; deserializeJson(d, prefs.getString("nets", "[]"));
+  for (JsonArray a : d.as<JsonArray>()) if (ssid == (const char *)(a[0] | "")) return String((const char *)(a[1] | ""));
+  return "";
+}
+// Conexión rápida al arrancar: la última red que anduvo, con su canal y su router, sin escanear (WiFiMulti escanea los 13 canales).
+bool wifiRapido() {
+  String ssid = prefs.getString("wlast", ""); uint8_t bssid[6]; int ch = prefs.getInt("wch", 0);
+  if (!ssid.length() || ch <= 0 || prefs.getBytes("wbssid", bssid, 6) != 6) return false;
+  String pass = passFor(ssid);
+  if (!pass.length() && !prefs.getBool("wopen", false)) return false;
+  WiFi.begin(ssid.c_str(), pass.c_str(), ch, bssid);
+  for (uint32_t t = millis(); millis() - t < 4000; vTaskDelay(pdMS_TO_TICKS(50))) if (WiFi.status() == WL_CONNECTED) return true;
+  WiFi.disconnect(false, false);
+  return false;
+}
+void wifiRecordar() {  // guardar la red actual para la conexión rápida del próximo arranque
+  String ssid = WiFi.SSID(); int ch = WiFi.channel(); uint8_t *b = WiFi.BSSID(); uint8_t old[6];
+  if (!b || !ssid.length()) return;
+  if (ssid == prefs.getString("wlast", "") && ch == prefs.getInt("wch", 0) && prefs.getBytes("wbssid", old, 6) == 6 && !memcmp(old, b, 6)) return;
+  prefs.putString("wlast", ssid); prefs.putInt("wch", ch); prefs.putBytes("wbssid", b, 6); prefs.putBool("wopen", passFor(ssid).length() == 0);
+}
 bool addNet(const String &ssid, const String &pass) {
   JsonDocument d; deserializeJson(d, prefs.getString("nets", "[]"));
   JsonArray arr = d.as<JsonArray>();
@@ -1043,10 +1076,14 @@ bool beginBridge(HTTPClient &http, const String &path, int timeoutMs) {
   http.setTimeout(timeoutMs); http.setConnectTimeout(2500);
   bool ok;
   if (bridgeHttps) {
-    if (secureClient) { secureClient->stop(); delete secureClient; }
-    secureClient = new WiFiClientSecure();
-    secureClient->setCACert(DESKPET_CA_ROOTS);
-    secureClient->setHandshakeTimeout(10);
+    tlsReusado = secureClient && secureClient->connected();
+    if (!tlsReusado) {  // objeto nuevo en cada conexión: reconectar el mismo objeto rompe el socket en el core 2.x
+      if (secureClient) { secureClient->stop(); delete secureClient; }
+      secureClient = new WiFiClientSecure();
+      secureClient->setCACert(DESKPET_CA_ROOTS);
+      secureClient->setHandshakeTimeout(10);
+    }
+    http.setReuse(true);
     ok = http.begin(*secureClient, bridgeOrigin + path);
   } else ok = http.begin(bridgeOrigin + path);
   if (!ok) return false;
@@ -1064,16 +1101,25 @@ String stateJson(const char *event, const String &text) {
   String s; serializeJson(d, s); return s;
 }
 bool bridgeCall(const char *method, const String &path, const uint8_t *body, size_t len, const char *ctype, const String &stateHdr, JsonDocument &out, int timeoutMs) {
-  HTTPClient http;
+  HTTPClient &http = httpB; uint32_t t0 = millis();
   if (!beginBridge(http, path, timeoutMs)) { bridgeOk = false; return false; }
   if (ctype) http.addHeader("Content-Type", ctype);
   if (stateHdr.length()) http.addHeader("X-Deskpet-State", stateHdr);
   int code = !strcmp(method, "POST") ? http.POST((uint8_t *)body, len) : http.GET();
+  if (code < 0 && tlsReusado) {  // la conexión guardada se había cerrado del otro lado: una nueva y otra vez
+    http.end(); if (secureClient) secureClient->stop();
+    if (!beginBridge(http, path, timeoutMs)) { bridgeOk = false; return false; }
+    if (ctype) http.addHeader("Content-Type", ctype);
+    if (stateHdr.length()) http.addHeader("X-Deskpet-State", stateHdr);
+    code = !strcmp(method, "POST") ? http.POST((uint8_t *)body, len) : http.GET();
+  }
   bool ok = false;
   if (code == 200) ok = !deserializeJson(out, http.getString());
   else { Serial.printf("Bridge %s %s -> %d\n", method, path.c_str(), code); if (code < 0) discHost = ""; }
   http.end();
   bridgeOk = (code == 200);
+  if (!ok && secureClient) secureClient->stop();
+  if (path != "/poll") Serial.printf("[t] %s %s -> %d en %lu ms%s\n", method, path.c_str(), code, (unsigned long)(millis() - t0), tlsReusado ? " (conexion reusada)" : "");
   return ok;
 }
 void pushInfo(const char *kind, const char *title, int count) {
@@ -1090,10 +1136,15 @@ void pushInfo(const char *kind, const char *title, int count) {
 }
 void playUrl(const String &path, int rate) {
   if (!audioReady()) return;
-  HTTPClient http;
+  HTTPClient &http = httpB; uint32_t t0 = millis();
   if (!beginBridge(http, path, 15000)) return;
-  if (http.GET() == 200) { speakingNow = true; audioSetRate(rate); audioPlayStream(http.getStreamPtr(), http.getSize()); audioSetRate(16000); speakingNow = false; }
+  int code = http.GET();
+  if (code < 0 && tlsReusado) { http.end(); if (secureClient) secureClient->stop(); if (!beginBridge(http, path, 15000)) return; code = http.GET(); }
+  Serial.printf("[t] audio -> %d, primer byte en %lu ms%s\n", code, (unsigned long)(millis() - t0), tlsReusado ? " (conexion reusada)" : "");
+  if (code == 200) { speakingNow = true; audioSetRate(rate); audioPlayStream(http.getStreamPtr(), http.getSize()); audioSetRate(16000); speakingNow = false; }
+  bool sobra = code != 200 || (secureClient && secureClient->available() > 0);  // si quedó audio sin leer, la conexión no sirve para el próximo pedido
   http.end();
+  if (sobra && secureClient) secureClient->stop();
 }
 void deliver(JsonDocument &d, bool proactive = false) {
   if (d["card"].is<JsonObject>()) {
@@ -1143,7 +1194,7 @@ bool keepListening() {
 
 void netTask(void *) {
   uint32_t lastTry = 0, lastPoll = 0, lastInfo = 0, offlineSince = millis();
-  bool mdnsUp = false;
+  bool mdnsUp = false, primera = true; int psAplicado = -1;  // primera: intentar al instante y por el camino rápido
   for (;;) {
     if (wifiSleep) {  // pantalla apagada con batería: la radio duerme del todo; al despertar vuelve sola
       if (WiFi.getMode() != WIFI_OFF) { if (mdnsUp) { MDNS.end(); mdnsUp = false; } WiFi.disconnect(true, false); WiFi.mode(WIFI_OFF); wifiOk = false; bridgeOk = false; }
@@ -1190,8 +1241,9 @@ void netTask(void *) {
       wifiOk = false; bridgeOk = false;
       if (mdnsUp) { MDNS.end(); mdnsUp = false; }
       // el WiFi se reintenta también con la PC del dictado conectada (si no, quedaba sin red para siempre); solo se evita mientras se graba
-      if (millis() - lastTry > (portalOn ? 30000UL : 6000UL) && !listenHeld) {
+      if ((primera || millis() - lastTry > (portalOn ? 30000UL : 6000UL)) && !listenHeld) {
         lastTry = millis();
+        if (primera) { primera = false; if (wifiRapido()) { vTaskDelay(pdMS_TO_TICKS(5)); continue; } }
         // el anuncio BLE le quita la antena al WiFi: pausarlo mientras reintenta (si no hay una PC usando el dictado)
         bool pauseAdv = bleOn && !dictActivo();
         if (pauseAdv) { NimBLEDevice::getAdvertising()->stop(); bleAdvPaused = true; }
@@ -1205,15 +1257,18 @@ void netTask(void *) {
     }
     if (!wifiOk) {
       wifiOk = true;
-      Serial.printf("WiFi OK: %s  IP %s\n", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str());
+      Serial.printf("WiFi OK: %s  IP %s  (%lu ms desde el arranque)\n", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(), (unsigned long)millis());
+      wifiRecordar();
       stopPortal();
-      WiFi.setSleep(WIFI_PS_MAX_MODEM);  // la radio duerme entre balizas: la mayor parte del ahorro en reposo
+      psAplicado = -1;  // el ahorro de radio se ajusta abajo según el estado de energía
       configTzTime("<-03>3", "pool.ntp.org", "time.google.com");
       mdnsUp = MDNS.begin("ai-square");
       lastInfo = 0;
       if (!apiOn) { const char *hk[] = {"X-Deskpet-Token"}; portal.collectHeaders(hk, 1); portal.on("/cmd", HTTP_POST, apiRoute); portal.begin(); apiOn = true; }
     }
     offlineSince = millis();
+    // radio: ahorro mínimo despierta (cada ida y vuelta de TLS esperaba una baliza: ~2,5 s por conexión); máximo solo en reposo
+    if (psAplicado != (int)wifiPsMax) { psAplicado = wifiPsMax; WiFi.setSleep(wifiPsMax ? WIFI_PS_MAX_MODEM : WIFI_PS_MIN_MODEM); }
     if (!timeOk) { struct tm t; if (getLocalTime(&t, 0) && t.tm_year > 120) timeOk = true; }
     if (reqPending) {
       String body; portENTER_CRITICAL(&mux); body = reqBody; reqPending = false; portEXIT_CRITICAL(&mux);
@@ -1229,17 +1284,18 @@ void netTask(void *) {
       if (ctlOutN > 0) { body = ctlOut[0]; for (int i = 1; i < ctlOutN; i++) ctlOut[i - 1] = ctlOut[i]; ctlOutN--; post = true; }
       else ctlWanted = false;
       portEXIT_CRITICAL(&mux);
-      HTTPClient http;
+      HTTPClient &http = httpB;
       if (beginBridge(http, "/control", 8000)) {
         http.addHeader("Content-Type", "application/json");
         int code = post ? http.POST(body) : http.GET();
         ctlJson = code == 200 ? http.getString() : String("");
+        if (code < 0 && secureClient) secureClient->stop();
         ctlNew = true;
       }
       http.end();
     } else if (agendaWanted) {
       agendaWanted = false;
-      HTTPClient http;
+      HTTPClient &http = httpB;
       if (beginBridge(http, "/agenda", 25000) && http.GET() == 200) { agendaJson = http.getString(); agendaNew = true; }
       http.end();
     } else if (modelChange) {
@@ -1292,6 +1348,7 @@ void applyPower(Pw p) {
     case PW_OFF:    frameMs = 250; imuMs = 80; pollMs = 0; infoMs = 0; setCpuFrequencyMhz(80); break;
   }
   wifiSleep = (p == PW_OFF) && (!charging || forceOff) && !portalOn;
+  wifiPsMax = p >= PW_DIM;
   if (wasQuiet && p < PW_DIM) pollNow = true;
   applyBrightness();
 }
@@ -1965,6 +2022,7 @@ void setup() {
   recBuf = (int16_t *)ps_malloc(DICT_MAX * 2);
   Serial.printf("Touch %s, IMU %s, Audio %s, PSRAM %s\n", touchOk ? "OK" : "FAIL", imuOk ? "OK" : "FAIL", aok ? "OK" : "FAIL", recBuf ? "OK" : "FAIL");
 
+  mbedtls_platform_set_calloc_free(tlsCalloc, heap_caps_free);
   cfgBridge = prefs.getString("bridge", ""); cfgToken = prefs.getString("token", "");
   WiFi.mode(WIFI_STA); WiFi.setHostname("ai-square");
   loadNets();

@@ -58,7 +58,9 @@ def test_usage_panel_is_gone_and_control_panel_replaces_it():
 
 
 def test_power_policy_scales_work_down_when_idle():
-    assert "WiFi.setSleep(WIFI_PS_MAX_MODEM)" in MAIN
+    # radio: ahorro máximo solo en reposo; despierta, mínimo (el máximo hacía tardar ~2,5 s cada conexión TLS)
+    assert "wifiPsMax = p >= PW_DIM" in MAIN
+    assert "WiFi.setSleep(wifiPsMax ? WIFI_PS_MAX_MODEM : WIFI_PS_MIN_MODEM)" in MAIN
     assert "setCpuFrequencyMhz(80)" in MAIN and "setCpuFrequencyMhz(240)" in MAIN
     assert "frameMs" in MAIN and "imuMs" in MAIN and "pollMs" in MAIN
     assert "if (!screenOff && !frozen && now - lastFrame >= frameMs)" in MAIN
@@ -69,3 +71,17 @@ def test_rest_state_is_static_and_makes_no_requests():
     assert "pollMs = 0; infoMs = 0" in MAIN and "else if (pollMs && " in MAIN
     assert "WiFi.mode(WIFI_OFF)" in MAIN and "pollNow" in MAIN
     assert "wifiSleep = (p == PW_OFF) && (!charging || forceOff)" in MAIN
+
+
+def test_worker_connection_is_reused_and_tls_uses_psram():
+    # una sola conexión TLS al Worker, reutilizada (con reintento si estaba cerrada) y con sus buffers en PSRAM
+    assert "HTTPClient httpB;" in MAIN and "HTTPClient http;" not in MAIN
+    assert "http.setReuse(true)" in MAIN and "if (code < 0 && tlsReusado)" in MAIN
+    assert "mbedtls_platform_set_calloc_free(tlsCalloc, heap_caps_free)" in MAIN
+
+
+def test_wifi_boot_fast_path():
+    # al arrancar: intento inmediato a la última red buena (canal y router guardados, sin escanear)
+    assert "bool wifiRapido()" in MAIN and "WiFi.begin(ssid.c_str(), pass.c_str(), ch, bssid)" in MAIN
+    assert "if (primera) { primera = false; if (wifiRapido())" in MAIN and "wifiRecordar();" in MAIN
+    assert "bleDeferred" in MAIN
