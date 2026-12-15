@@ -47,7 +47,7 @@
 #define QMI_ADDR 0x6B
 #define SW 240
 #define SH 240
-#define FW_VERSION "6.1"
+#define FW_VERSION "6.2"
 
 Arduino_DataBus *bus = new Arduino_ESP32SPI(LCD_DC, LCD_CS, LCD_SCK, LCD_MOSI, GFX_NOT_DEFINED);
 Arduino_GFX *panel = new Arduino_ST7789(bus, LCD_RST, 0, true, SW, SH);
@@ -107,6 +107,7 @@ uint32_t nextSaccade = 0;
 bool touchLooking = false; float touchLX = 0, touchLY = 0;
 int volume = 75, brightness = 85;
 bool micEnabled = true, bleOn = false;
+volatile bool bleDeferred = false, bleAdvPaused = false;  // BLE después del WiFi; anuncio pausado mientras el WiFi reintenta
 bool mouseMode = false;  // modo "Mouse y presentador" (HID por BLE)
 uint32_t tRender = 0, tLvgl = 0, frames = 0, fpsShown = 0;
 uint32_t volShownUntil = 0;
@@ -1191,7 +1192,11 @@ void netTask(void *) {
       // el WiFi se reintenta también con la PC del dictado conectada (si no, quedaba sin red para siempre); solo se evita mientras se graba
       if (millis() - lastTry > (portalOn ? 30000UL : 6000UL) && !listenHeld) {
         lastTry = millis();
+        // el anuncio BLE le quita la antena al WiFi: pausarlo mientras reintenta (si no hay una PC usando el dictado)
+        bool pauseAdv = bleOn && !dictActivo();
+        if (pauseAdv) { NimBLEDevice::getAdvertising()->stop(); bleAdvPaused = true; }
         if (netCount > 0) wifiMulti.run(dictActivo() ? 5000 : 9000);
+        if (pauseAdv && bleOn) { NimBLEDevice::getAdvertising()->start(); bleAdvPaused = false; }
       }
       if (portalOn && dictActivo()) stopPortal();
       if (!portalOn && !dictActivo() && (netCount == 0 || millis() - offlineSince > 90000UL)) startPortal();
@@ -1963,7 +1968,7 @@ void setup() {
   cfgBridge = prefs.getString("bridge", ""); cfgToken = prefs.getString("token", "");
   WiFi.mode(WIFI_STA); WiFi.setHostname("ai-square");
   loadNets();
-  if (prefs.getBool("dict", false)) bleStart();
+  bleDeferred = prefs.getBool("dict", false);  // el BLE arranca después del WiFi: si va primero, el WiFi no logra asociarse
   xTaskCreatePinnedToCore(netTask, "net", 16384, nullptr, 1, nullptr, 0);
   lastInteraction = millis(); wakeUntil = millis() + 60000;
   react(E_SLEEP, 1200);
@@ -1971,6 +1976,7 @@ void setup() {
 }
 
 void loop() {
+  if (bleDeferred && (wifiOk || millis() > 45000)) { bleDeferred = false; bleStart(); }  // WiFi listo (o 45 s sin red): recién ahí el BLE
   static uint32_t bootAt = millis(); static uint8_t stage = 0;
   if (stage == 0 && millis() - bootAt > 1200) { stage = 1; react(E_HAPPY, 1800); }
   if (suspendWanted) enterSuspend();
