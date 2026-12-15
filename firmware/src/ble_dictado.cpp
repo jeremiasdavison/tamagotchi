@@ -93,6 +93,33 @@ static uint8_t codificar(int16_t s, int &pred, int &idx) {
   return c;
 }
 
+static size_t vN = 0; static int vPred = 0, vIdx = 0; static uint16_t vSec = 0;
+bool dictVivoInicio() {
+  vN = 0; vPred = vIdx = 0; vSec = 0;
+  static uint8_t s = 'S';
+  return enviar(&s, 1);
+}
+static bool vivoMandar(const int16_t *pcm, size_t n, bool todo) {
+  static uint8_t p[244];
+  size_t carga = min((size_t)(mtu - 3), sizeof p) - 3;
+  while (n - vN >= (todo ? 1 : carga * 2)) {
+    size_t k = 0;
+    while (k < carga && vN < n) {
+      uint8_t b = codificar(pcm[vN++], vPred, vIdx);
+      if (vN < n) b |= codificar(pcm[vN++], vPred, vIdx) << 4;
+      p[3 + k++] = b;
+    }
+    p[0] = 'D'; memcpy(p + 1, &vSec, 2); vSec++;
+    if (!enviar(p, 3 + k)) return false;
+  }
+  return true;
+}
+bool dictVivoEmpujar(const int16_t *pcm, size_t n) { return vivoMandar(pcm, n, false); }
+bool dictVivoFin(const int16_t *pcm, size_t n) {
+  static uint8_t e = 'E';
+  return vivoMandar(pcm, n, true) && enviar(&e, 1);
+}
+
 bool dictEnviar(const int16_t *pcm, size_t n) {
   static uint8_t p[244];
   p[0] = 'B'; uint32_t total = n; memcpy(p + 1, &total, 4);

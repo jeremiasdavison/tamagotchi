@@ -398,7 +398,7 @@ static lv_disp_draw_buf_t drawBuf;
 static lv_disp_drv_t dispDrv;
 static lv_indev_drv_t indevDrv;
 lv_obj_t *faceCanvas, *lblTime, *lblBatt, *lblSub, *volBox, *volBar, *volLbl;
-lv_obj_t *iPnl, *iList, *iDate, *iAgenda, *iAvLbl, *cPnl, *cRows, *cFoot, *cChip[3], *cRemember, *pBtSub, *ddModel, *pnl, *pTime, *pDate, *pWifi, *pWifiSub, *pBrain, *pBrainSub, *pBatt, *pBattSub, *pBattBar, *pBattIcon, *pBt, *pFoot, *sVol = nullptr, *sBri;
+lv_obj_t *iPnl, *iList, *iDate, *iAgenda, *iAvLbl, *cPnl, *cRows, *cFoot, *cChip[3], *cRemember, *cDict, *pBtSub, *ddModel, *pnl, *pTime, *pDate, *pWifi, *pWifiSub, *pBrain, *pBrainSub, *pBatt, *pBattSub, *pBattBar, *pBattIcon, *pBt, *pFoot, *sVol = nullptr, *sBri;
 volatile bool tpDown = false; volatile int tpX = 0, tpY = 0;
 
 void flushCb(lv_disp_drv_t *d, const lv_area_t *a, lv_color_t *c) {
@@ -551,6 +551,8 @@ void onBri(lv_event_t *e) { brightness = lv_slider_get_value(lv_event_get_target
 // conectores que informa el cerebro (lo que se puede prender o apagar en esta charla)
 struct Conn { char id[16]; char n[20]; char d[30]; bool on; };
 Conn ctlConn[10]; int ctlN = 0;
+bool dictMode = false;  // true: la voz va a la PC como dictado (sin IA); false: habla con la IA
+void onDictMode(lv_event_t *e);
 bool ctlPriv = false, ctlRemember = false; char ctlPerfil[12] = ""; int ctlExp = 0, ctlCharla = 0;
 lv_obj_t *cState;
 bool agendaScroll = false;
@@ -660,6 +662,9 @@ void buildUI() {
   cRows = plain(cPnl, 220, LV_SIZE_CONTENT);
   lv_obj_set_flex_flow(cRows, LV_FLEX_FLOW_COLUMN); lv_obj_set_style_pad_row(cRows, 6, 0);
   { lv_obj_t *w = card(cRows, 220); label(w, &lv_font_montserrat_14, COL_SUB, "Cargando..."); }
+  ctlRemember = prefs.getBool("ctlfix", false); dictMode = prefs.getBool("dmode", false);
+  section(cPnl, "VOZ");
+  toggleRow(cPnl, "Dictado", "escribe en la PC, sin IA", dictMode, onDictMode, 0, &cDict);
   section(cPnl, "MODO");
   lv_obj_t *chips = plain(cPnl, 220, 34);
   lv_obj_set_flex_flow(chips, LV_FLEX_FLOW_ROW); lv_obj_set_style_pad_column(chips, 6, 0);
@@ -737,6 +742,11 @@ void onChip(lv_event_t *e) {
   String b; serializeJson(q, b); ctlPost(b);
 }
 void onNewChat(lv_event_t *) { ctlPost("{\"accion\":\"nueva\"}"); lv_label_set_text(cFoot, "Charla nueva: contexto limpio y conectores como al inicio."); }
+void onDictMode(lv_event_t *e) {
+  dictMode = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
+  prefs.putBool("dmode", dictMode);
+  lv_label_set_text(cFoot, dictMode ? (dictActivo() ? "Dictado: lo que digas se escribe en la PC." : "Dictado activo, pero no hay PC conectada.") : "Hablás con la IA.");
+}
 void onRemember(lv_event_t *e) { ctlRemember = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED); prefs.putBool("ctlfix", ctlRemember); }
 
 void updateControl() {
@@ -1113,8 +1123,12 @@ void deliver(JsonDocument &d, bool proactive = false) {
 void apiRoute();
 void fail(const char *msg) { JsonDocument e; e["reply"] = msg; e["expression"] = "sad"; deliver(e); }
 
+bool dictVivo = false;
+bool keepListeningDict();
 // escucha: termina al soltar (push-to-talk) o, si fue un toque, al detectar silencio
 volatile bool tapMode = false; uint32_t listenStart = 0, lastLoud = 0; bool heardVoice = false;
+bool keepListening();
+bool keepListeningDict() { return keepListening() && dictVivoEmpujar(recBuf, audioRecN); }
 bool keepListening() {
   uint32_t now = millis();
   if (micLevel > 0.07f) { lastLoud = now; heardVoice = true; }
@@ -1143,10 +1157,18 @@ void netTask(void *) {
       listenWanted = false;
       size_t n = 0;
       listenStart = lastLoud = millis(); heardVoice = false;
-      bool dictando = dictActivo();
-      if (audioReady() && recBuf) { listening = true; n = audioRecord(recBuf, dictando ? DICT_MAX : REC_MAX, keepListening); listening = false; }
+      if (dictMode && !dictActivo()) { listenHeld = false; fail("Dictado: no hay PC conectada."); continue; }
+      bool dictando = dictMode && dictActivo();
+      dictVivo = dictando && prefs.getBool("dlive", true);
+      if (dictVivo && !dictVivoInicio()) dictVivo = false;
+      if (audioReady() && recBuf) { listening = true; n = audioRecord(recBuf, dictando ? DICT_MAX : REC_MAX, dictVivo ? keepListeningDict : keepListening); listening = false; }
       listenHeld = false;
       if (!audioReady()) fail("No tengo microfono andando.");
+      else if (dictVivo) {
+        thinkingNow = true;
+        if (!dictVivoFin(recBuf, n)) fail("No pude mandar el audio a la PC.");
+        thinkingNow = false;
+      }
       else if (n < 16000 / 3 || (tapMode && !heardVoice)) { /* nada */ }
       else if (dictando) {
         thinkingNow = true;
@@ -1166,9 +1188,10 @@ void netTask(void *) {
     if (WiFi.status() != WL_CONNECTED) {
       wifiOk = false; bridgeOk = false;
       if (mdnsUp) { MDNS.end(); mdnsUp = false; }
-      if (millis() - lastTry > (portalOn ? 30000UL : 6000UL) && !listenHeld && !dictActivo()) {
+      // el WiFi se reintenta también con la PC del dictado conectada (si no, quedaba sin red para siempre); solo se evita mientras se graba
+      if (millis() - lastTry > (portalOn ? 30000UL : 6000UL) && !listenHeld) {
         lastTry = millis();
-        if (netCount > 0) wifiMulti.run(9000);
+        if (netCount > 0) wifiMulti.run(dictActivo() ? 5000 : 9000);
       }
       if (portalOn && dictActivo()) stopPortal();
       if (!portalOn && !dictActivo() && (netCount == 0 || millis() - offlineSince > 90000UL)) startPortal();
@@ -1715,7 +1738,7 @@ String fmt(const char *f, ...) {
 }
 
 const char *HELP =
-  "modo mouse|normal | mouse [sens <n>|invx|invy] | status | info | wifi | scan | wifilist | ble on|off | dictado on|off | blescan [seg] | sensores | imu | bateria | temp | memoria |"
+  "modo mouse|normal | mouse [sens <n>|invx|invy] | status | info | wifi | scan | wifilist | ble on|off | dictado on|off|dictar|ia|vivo|final | blescan [seg] | sensores | imu | bateria | temp | memoria |"
   " vol <0-100> | volup | voldown | brillo <0-100> | mic on|off | ui mesh|bolsillo | info abrir|cerrar | expr <idle|happy|curious|thinking|sleepy|sleep|sad|angry|surprised|love|dizzy> |"
   " actualizar [instalar <codigo>|estado|revertir] | say <texto> | panel abrir|cerrar | beep [hz] [ms] | control abrir|cerrar | hoy abrir|cerrar | modelo [nombre] | dormir | despertar | suspender | fps | reiniciar";
 
@@ -1758,7 +1781,9 @@ String runCmd(String l, bool remote) {
   }
   if (w == "dictado") {
     if (arg == "on" || arg == "off") { prefs.putBool("dict", arg == "on"); bleStop(); if (arg == "on") bleStart(); }
-    return String("dictado ") + (prefs.getBool("dict", false) ? "on" : "off") + (dictActivo() ? " | PC conectada" : " | sin PC");
+    if (arg == "dictar" || arg == "ia") { dictMode = arg == "dictar"; prefs.putBool("dmode", dictMode); if (cDict) { if (dictMode) lv_obj_add_state(cDict, LV_STATE_CHECKED); else lv_obj_clear_state(cDict, LV_STATE_CHECKED); } }
+    if (arg == "vivo" || arg == "final") prefs.putBool("dlive", arg == "vivo");
+    return String("dictado ") + (prefs.getBool("dict", false) ? "on" : "off") + " | " + (dictMode ? "modo DICTADO" : "modo IA") + " | " + (prefs.getBool("dlive", true) ? "en vivo" : "al soltar") + (dictActivo() ? " | PC conectada" : " | sin PC");
   }
   if (w == "wifilist") {
     JsonDocument d; deserializeJson(d, prefs.getString("nets", "[]"));

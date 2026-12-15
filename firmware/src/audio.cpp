@@ -74,10 +74,12 @@ void audioSetRate(int rate) {
   curRate = rate;
 }
 
+volatile size_t audioRecN = 0;
 size_t audioRecord(int16_t *buf, size_t maxSamples, bool (*keepGoing)()) {
   if (!ok) return 0;
   static int16_t frame[512];  // 256 cuadros estéreo
   size_t n = 0, br;
+  audioRecN = 0;
   i2s_zero_dma_buffer(I2S_NUM_0);
   // descartar lo viejo que quedó en el DMA
   for (int i = 0; i < 4; i++) i2s_read(I2S_NUM_0, frame, sizeof frame, &br, 20);
@@ -89,6 +91,7 @@ size_t audioRecord(int16_t *buf, size_t maxSamples, bool (*keepGoing)()) {
       int16_t s = frame[i * 2];  // micrófono 1 (canal izquierdo)
       buf[n++] = s; acc += (float)s * s;
     }
+    audioRecN = n;
     if (frames) micLevel = min(1.0f, sqrtf(acc / frames) / 4000.0f);
   }
   micLevel = 0;

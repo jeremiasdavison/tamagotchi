@@ -16,6 +16,16 @@ mic on
 
 Queda guardado. Si la placa ya se configuró desde otra computadora, no hace falta repetirlo.
 
+## En vivo o al soltar
+
+Por defecto es **en vivo**: la placa manda el audio mientras hablás y la Mac escribe cada tramo en la
+primera pausa (cada ~2,5 s o más), sin esperar a que sueltes. Por consola serie:
+
+```
+dictado vivo     # en vivo (default)
+dictado final    # graba todo, manda al soltar y transcribe junto
+```
+
 ## En la Mac
 
 Necesita Python 3.9 o más nuevo. Desde la carpeta del repo:
@@ -29,6 +39,20 @@ python3 -m venv .venv-dictado
 La primera vez descarga el modelo de voz (unos 480 MB). macOS va a pedir permisos para la
 app desde la que lo corrés (Terminal): **Bluetooth** y, en Ajustes > Privacidad y
 seguridad, **Accesibilidad** (para pegar el texto).
+
+## Que arranque solo (Mac)
+
+Para no correr el programa cada vez, dejalo como servicio en segundo plano. Se inicia al abrir sesión,
+se reinicia si se cae y se reconecta solo cuando la placa aparece:
+
+```bash
+bash tools/dictado_mac_autoinicio.sh instalar      # opciones: --modelo base, --enter
+bash tools/dictado_mac_autoinicio.sh estado        # ver si corre (y las últimas líneas del log)
+bash tools/dictado_mac_autoinicio.sh quitar
+```
+
+El instalador imprime el programa de Python al que hay que darle **Accesibilidad** y **Bluetooth** en
+Ajustes > Privacidad y seguridad (una sola vez). Log: `~/Library/Logs/ai-square-dictado.log`.
 
 ## En Windows
 

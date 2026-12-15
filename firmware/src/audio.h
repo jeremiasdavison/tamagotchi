@@ -6,6 +6,7 @@
 bool audioInit();
 bool audioReady();
 // Graba mono mientras keepGoing() sea true (o hasta maxSamples). Devuelve cantidad de muestras.
+extern volatile size_t audioRecN;  // muestras grabadas hasta ahora (para mandarlas mientras se graba)
 size_t audioRecord(int16_t *buf, size_t maxSamples, bool (*keepGoing)());
 // Reproduce PCM 16 bit mono 16 kHz leído de un stream HTTP (len bytes, o -1 = hasta que cierre).
 void audioPlayStream(WiFiClient *s, int len);
