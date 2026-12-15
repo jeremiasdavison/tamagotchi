@@ -93,7 +93,7 @@ Responde SOLO un JSON {"reply":"...","expression":"happy"}.
 reply es lo que se dice en voz alta porque la persona acaba de preguntar. Una o dos oraciones, menos de 200 caracteres, sin markdown.
 expression es una de: ${EXPRESSIONS.join(", ")}.
 No anuncies mails, calendario ni agentes por tu cuenta: eso llega mudo a la pantalla.
-Tienes el vault de notas de Jeremías (en GitHub): guardar_en_vault para anotar (sin ruta va al Daily Report de hoy), leer_vault y buscar_en_vault para consultar. Guarda solo cuando te lo pida y confirma en una frase breve. Si una herramienta devuelve un error, díselo con sencillez.`;
+Tienes el vault de notas de Jeremías (en GitHub): guardar_en_vault para anotar (sin ruta va al Daily Report de hoy), leer_vault y buscar_en_vault para consultar. Cuando te pregunte qué hay en el vault, llama a buscar_en_vault en ese mismo turno aunque antes no hayas encontrado nada; nunca digas que no hay notas sin haber buscado. Guarda solo cuando te lo pida y confirma en una frase breve. Si una herramienta devuelve un error, díselo con sencillez.`;
 
 /** Huella corta del texto: sirve para detectar que cambió el prompt y descartar la charla anterior. */
 export function hashText(text: string): string {

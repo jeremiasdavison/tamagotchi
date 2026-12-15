@@ -22,3 +22,9 @@ test("unwrapMcp marca error de la herramienta (sin conexion)", () => {
   assert.equal(r.successful, false);
   assert.match(r.error, /connection/);
 });
+
+test("unwrapMcp usa data_preview cuando no viene data (búsqueda de código)", () => {
+  const prev = { data: { results: [{ tool_slug: "GITHUB_SEARCH_CODE", response: { successful: true, data_preview: { items: [{ path: "Freelance/Positivo/Positivo-Project.md" }] } } }] } };
+  const r = unwrapMcp(JSON.stringify(wrap(prev))) as { data: { items: { path: string }[] } };
+  assert.equal(r.data.items[0].path, "Freelance/Positivo/Positivo-Project.md");
+});

@@ -18,5 +18,7 @@ export function unwrapMcp(raw: string): unknown {
   if (!r0) return { successful: d?.successful !== false, error: d?.error || null, data: d?.data ?? d };
   const resp = r0.response ?? r0;
   if (r0.error && !resp.error) return { ...resp, successful: false, error: r0.error };
+  // las respuestas grandes (p. ej. GITHUB_SEARCH_CODE) vienen en data_preview en vez de data
+  if (resp && resp.data === undefined && resp.data_preview !== undefined) return { ...resp, data: resp.data_preview };
   return resp;
 }

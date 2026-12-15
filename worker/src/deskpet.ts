@@ -17,6 +17,7 @@ function num(value: unknown, fallback = 0): number {
 }
 
 export class DeskpetHub extends DurableObject<Env> {
+  private mcpSesion: { extra: Record<string, string>; hasta: number } | null = null;
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
@@ -125,8 +126,11 @@ export class DeskpetHub extends DurableObject<Env> {
 
   private async brain(body: unknown): Promise<Response> {
     const text = typeof body === "object" && body && "text" in body ? String((body as { text: unknown }).text) : "";
+    const t0 = Date.now();
     const turn = await this.replyTo(text || "(sin texto)");
+    const t1 = Date.now();
     const audio = await this.maybeSpeak(turn);
+    console.log(JSON.stringify({ event: "tiempos", ruta: "brain", modelo_ms: t1 - t0, voz_ms: Date.now() - t1, modelo: this.provider()?.model }));
     return json(200, audio ? { ...turn, ...audio, speech: true } : { ...turn, speech: true });
   }
 
@@ -135,10 +139,14 @@ export class DeskpetHub extends DurableObject<Env> {
     if (!provider) return json(200, { reply: "Falta la clave de voz en el worker.", expression: "sad", speech: false });
     const pcm = new Uint8Array(await req.arrayBuffer());
     if (pcm.byteLength < 16000 / 3) return json(200, { reply: "No te escuché.", expression: "curious" });
+    const t0 = Date.now();
     const heard = await this.transcribe(provider, pcm);
+    const t1 = Date.now();
     if (!heard) return json(200, { reply: "¿Qué dijiste?", expression: "curious" });
     const turn = await this.replyTo(heard);
+    const t2 = Date.now();
     const audio = await this.maybeSpeak(turn);
+    console.log(JSON.stringify({ event: "tiempos", ruta: "listen", stt_ms: t1 - t0, modelo_ms: t2 - t1, voz_ms: Date.now() - t2, modelo: provider.model, seg_audio: +(pcm.byteLength / 32000).toFixed(1) }));
     return json(200, { ...turn, heard, ...(audio || {}), speech: true });
   }
 
@@ -390,16 +398,25 @@ export class DeskpetHub extends DurableObject<Env> {
       if (!res.ok) throw new Error(`composio ${tool} ${res.status}`);
       return res;
     };
-    const init = await rpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "ai-square", version: "1" } } });
-    const sid = init.headers.get("mcp-session-id");
-    const extra: Record<string, string> = sid ? { "mcp-session-id": sid } : {};
-    await init.text();
-    await rpc({ jsonrpc: "2.0", method: "notifications/initialized" }, extra).then((r) => r.text()).catch(() => "");
-    const res = await rpc({
+    // la sesión MCP se reutiliza unos minutos: abrir una nueva son dos viajes más (~0,7 s) en cada herramienta
+    const abrir = async () => {
+      const init = await rpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "ai-square", version: "1" } } });
+      const sid = init.headers.get("mcp-session-id") || "";
+      const extra: Record<string, string> = sid ? { "mcp-session-id": sid } : {};
+      await init.text();
+      await rpc({ jsonrpc: "2.0", method: "notifications/initialized" }, extra).then((r) => r.text()).catch(() => "");
+      this.mcpSesion = { extra, hasta: Date.now() + 5 * 60_000 };
+      return extra;
+    };
+    const llamar = async (extra: Record<string, string>) => unwrapMcp(await (await rpc({
       jsonrpc: "2.0", id: 2, method: "tools/call",
       params: { name: "COMPOSIO_MULTI_EXECUTE_TOOL", arguments: { tools: [{ tool_slug: tool, arguments: args }], sync_response_to_workbench: false, thought: "aviso de la placa", current_step: "FETCHING" } },
-    }, extra);
-    return unwrapMcp(await res.text());
+    }, extra)).text());
+    const s = this.mcpSesion;
+    if (s && s.hasta > Date.now()) {
+      try { return await llamar(s.extra); } catch { this.mcpSesion = null; }  // sesión vencida en Composio: se abre otra
+    }
+    return await llamar(await abrir());
   }
 
   private async gmailUnread(): Promise<number | null> {
